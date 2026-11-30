@@ -246,6 +246,27 @@ expect("the last \u{201C}Found N FTDI devices\u{201D} line", olaFoundDevices(ola
 expect("the line itself is kept", olaFoundDevices(olaLog)?.line.hasSuffix("Found 1 FTDI device") == true)
 expect("no such line: nil", olaFoundDevices("olad started\nFound the config\n") == nil)
 
+// 1.34: olad writes one "Found N" line per FTDI product ID, the Open DMX box's (24577) first. The church
+// Mac's good start-ups on 29 Nov 2026 (lights working) had these lines, and the snapshot said ola_found 0.
+let churchLog = """
+2026-11-29 09:01:12.410 plugins/ftdidmx/FtdiWidget.cpp:133: Found 1 FTDI devices with PID: 24577.
+2026-11-29 09:01:12.411 plugins/ftdidmx/FtdiWidget.cpp:165: Found FTDI device with serial 'BG00UYA6' and name 'FT232R USB UART'
+2026-11-29 09:01:12.412 plugins/ftdidmx/FtdiWidget.cpp:133: Found 0 FTDI devices with PID: 24593.
+2026-11-29 09:01:12.420 olad/PluginManager.cpp:101: Installed device: FT232R USB UART with serial number: BG00UYA6:13-BG00UYA6
+2026-11-29 09:01:13.002 olad/Universe.cpp:214: Patched 13-BG00UYA6-O-1 to universe 3
+"""
+let church = olaFoundDevices(churchLog)
+expect("one line per PID: the box's 1 counts, the other PID's 0 doesn't hide it", church?.count == 1, "\(String(describing: church))")
+expect("the \u{201C}Found FTDI device \u{2026}\u{201D} name line isn't a count", church?.line.contains("serial 'BG00UYA6'") == false, church?.line ?? "nil")
+expect("both PIDs' lines are kept", church?.line.contains("24577") == true && church?.line.contains("24593") == true, church?.line ?? "nil")
+let devMacLog = """
+2026-11-15 16:45:16.704 plugins/ftdidmx/FtdiWidget.cpp:133: Found 0 FTDI devices with PID: 24577.
+2026-11-15 16:45:16.704 plugins/ftdidmx/FtdiWidget.cpp:133: Found 0 FTDI devices with PID: 24593.
+"""
+expect("no box (dev Mac, 15 Nov): 0", olaFoundDevices(devMacLog)?.count == 0)
+expect("a rescan (SIGHUP) that finds the box: the newest line per PID",
+       olaFoundDevices(devMacLog + "\n" + churchLog)?.count == 1 && olaFoundDevices(churchLog + "\n" + devMacLog)?.count == 0)
+
 let big = String(repeating: "a", count: 30_000) + "THE END"
 let capped = capText(big, maxBytes: 20_000)
 expect("capped to about the limit", capped.utf8.count < 20_100, "\(capped.utf8.count)")

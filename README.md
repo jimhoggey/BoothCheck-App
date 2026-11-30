@@ -23,8 +23,13 @@ its window once so whoever sits down sees what to fix.
      once and nothing is asked. If it isn't there after 10 seconds, a **big sign in the middle of the
      screen** (over a dimmed backdrop) says to unplug the USB cable from the DMX box and plug it back
      in, with a short animation of exactly that: an interface left plugged in sometimes only shows up
-     again that way. The replug is picked up within a second ("Found it"), the wait runs up to 90
-     seconds so someone can get to the cable, and **Carry on without it** skips it
+     again that way. The replug is picked up within a second ("Found it"). **Lightkey isn't opened
+     without the box** (it would only have to be reopened once the box is back), so the wait has no
+     end: at 90 seconds the sign says "Booth Check needs you: the lights can't work until the DMX box
+     is back" and the backdrop slowly pulses red (one gentle swell every 1.25 s, never a strobe); at 2
+     minutes it adds what else to try (the Mac's other USB port, another cable). Only **Carry on
+     without it** opens Lightkey without the box. The waits are timed on the Mac's uptime, which
+     doesn't jump when the clock syncs at login
   2. Open any other apps, such as ProPresenter
   3. With a Stream Deck: open **Lightkey without the show**, wait for its MIDI input (the Stream
      Deck plugin looks for it when it starts; not there after 45 seconds, and the start-up opened
@@ -512,7 +517,7 @@ in This Mac. Both keep every step in the Log.
 | `check_failed` | a row goes warn or fail (not during a start-up) | `check`, `title`, `status`, `detail`, `spell` (how many times this session) |
 | `check_recovered` | it's OK again | `check`, `title`, `for_s`, `cleared_by`: `by_itself`, `fix:<button>`, `run:<change>`, `self_repair:<what>`, `startup` (Get the show started) |
 | `check_cleared` | a row muted or switched off while not OK | `check`, `for_s`, `cleared_by` (muted, gone) |
-| `person` | someone acted, or had to | `action`, `during` (startup, service, shutdown), and for a row `check`, `title`, `row_status`. Actions: `fix` (a row's button, `button`), `run` / `cancel` (the change sheet, `key`: e.g. `dmxReconnect` is Reconnect the lights…, `dmxRestart` Restart Lightkey…), `check_again`, `start_show`, `mute`, `unmute`, `not_yet` (`trigger`, `left_s`), `update`, `replug` (the replug card: `result` found, skipped or timeout, `wait_s`), `authenticate` (Lightkey asked for the password: `wait_s`, `result`) |
+| `person` | someone acted, or had to | `action`, `during` (startup, service, shutdown), and for a row `check`, `title`, `row_status`. Actions: `fix` (a row's button, `button`), `run` / `cancel` (the change sheet, `key`: e.g. `dmxReconnect` is Reconnect the lights…, `dmxRestart` Restart Lightkey…), `check_again`, `start_show`, `mute`, `unmute`, `not_yet` (`trigger`, `left_s`), `update`, `replug` (the replug card: `result` found or skipped, `wait_s`, `alert_shown` 1 = it reached the red stage at 90 s), `authenticate` (Lightkey asked for the password: `wait_s`, `result`) |
 | `settings_changed` | This Mac settings changed | `keys`, `this_mac_open` (0 = Booth Check changed it itself) |
 | `setting` | a logged setting (mute, show, profile…) | `key`, `value` |
 | `self_repair`, `dmx_recovery`, `dmx_snapshot`, `deck_profile`, `power_change` | Booth Check fixing or recording something | `what`/`rung`, `result` (`what` `deck_helper_update`: a login start-up updated an out-of-date deck lights helper, `result` ok or failed; `deck_profile_restore`: `broke_again`, `no_copy`, `asks_restore` = Stream Deck's own restore question is up) |

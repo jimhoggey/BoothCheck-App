@@ -845,6 +845,32 @@ func replugFrame(_ phase: Double) -> (out: Double, step: Int) {
     }
 }
 
+/// How far the start-up's wait for the DMX box has got. Lightkey isn't opened without the box unless
+/// someone presses Carry on without it (1.34: on 29 Nov 2026 the box never came back, the old 90-second
+/// wait opened Lightkey anyway, the lights stayed dead and the Mac had to be restarted). The replug card
+/// comes at 10 s; at 90 s it calls for attention (the backdrop pulses red); at 2 minutes it adds what
+/// else to try. Seconds since the step began, on `systemUptime` (the wall clock can jump at login).
+enum ReplugStage: Int, Comparable {
+    case notYet, replug, attention, advice
+    static func < (a: ReplugStage, b: ReplugStage) -> Bool { a.rawValue < b.rawValue }
+}
+
+func replugStage(elapsed: TimeInterval) -> ReplugStage {
+    switch elapsed {
+    case ..<10: return .notYet
+    case ..<90: return .replug
+    case ..<120: return .attention
+    default: return .advice
+    }
+}
+
+/// The red backdrop's opacity in the attention stage at time `t` (seconds): a smooth swell between
+/// 0.30 and 0.60, one every 1.25 s. Gentle on purpose (a church, people sensitive to flashing): well
+/// under the 3-a-second limit for flashes, and never a hard on/off.
+func replugBackdropAlpha(_ t: Double) -> Double {
+    0.30 + 0.30 * (0.5 - 0.5 * cos(2 * .pi * t / 1.25))
+}
+
 /// Whether a finished start-up should settle: it ended with warnings (say, a DMX link Booth Check
 /// couldn't confirm while someone was still typing Lightkey's password), but nothing needs fixing now.
 /// The panel then turns green and goes, instead of staying up for good (church Mac, 3 Oct 2026).
@@ -1206,18 +1232,26 @@ func selfRepairWords(_ r: SelfRepair) -> (title: String, detail: String) {
 
 let olaLogPath = NSHomeDirectory() + "/Library/Logs/Lightkey OLA.log"
 
-/// The last "Found N FTDI devices" line in olad's log (`~/Library/Logs/Lightkey OLA.log`).
+/// How many FTDI devices olad's latest scan found, from its log (`~/Library/Logs/Lightkey OLA.log`).
+/// OLA's ftdidmx plugin writes one "Found N FTDI devices with PID: P." line for each product ID it
+/// looks for, 24577 (FT232R, the blue Open DMX box) and then 24593, so the count is the newest line
+/// for each PID, added up; `line` holds those lines. Up to 1.33 only the very last line counted, PID
+/// 24593's "Found 0", so every snapshot said `ola_found` 0, also with the box working (29 Nov 2026).
 func olaFoundDevices(_ log: String) -> (count: Int, line: String)? {
-    for raw in log.split(separator: "\n").reversed() {
-        let line = String(raw)
+    var latest: [String: (count: Int, line: String)] = [:]
+    var pids: [String] = []
+    for raw in log.split(separator: "\n") {
+        let line = String(raw).trimmingCharacters(in: .whitespaces)
         guard let r = line.range(of: "Found ") else { continue }
         let rest = line[r.upperBound...]
         let digits = rest.prefix { $0.isNumber }
-        if let n = Int(digits), rest.dropFirst(digits.count).hasPrefix(" FTDI device") {
-            return (n, line.trimmingCharacters(in: .whitespaces))
-        }
+        guard let n = Int(digits), rest.dropFirst(digits.count).hasPrefix(" FTDI device") else { continue }
+        let pid = line.range(of: "PID:").map { line[$0.upperBound...].trimmingCharacters(in: CharacterSet(charactersIn: " .")) } ?? ""
+        if latest[pid] == nil { pids.append(pid) }
+        latest[pid] = (n, line)
     }
-    return nil
+    guard !pids.isEmpty else { return nil }
+    return (pids.reduce(0) { $0 + latest[$1]!.count }, pids.map { latest[$0]!.line }.joined(separator: " / "))
 }
 
 /// The last `maxBytes` of a file (all of it when it's shorter); nil when it can't be opened.
@@ -5112,17 +5146,18 @@ extension Booth {
     }
 
     /// Re-tests `test` every `interval` seconds until it passes, `timeout` runs out, or `stop` says
-    /// to give up (checked on the main thread). Shell-based tests run off the main thread.
+    /// to give up (checked on the main thread). Shell-based tests run off the main thread. Timed on
+    /// `systemUptime`: at login the wall clock can jump when network time syncs.
     private func poll(every interval: TimeInterval = 1, for timeout: TimeInterval, background: Bool = false,
                       _ test: @escaping () -> Bool, stop: @escaping () -> Bool = { false },
                       done: @escaping (Bool) -> Void) {
-        let deadline = Date().addingTimeInterval(timeout)
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
         func attempt() {
             let evaluate = {
                 let ok = test()
                 DispatchQueue.main.async {
                     if ok { done(true) }
-                    else if stop() || Date() > deadline { done(false) }
+                    else if stop() || ProcessInfo.processInfo.systemUptime > deadline { done(false) }
                     else { DispatchQueue.main.asyncAfter(deadline: .now() + interval) { attempt() } }
                 }
             }
@@ -5148,34 +5183,49 @@ extension Booth {
             // back in (church Mac, 29 Sept 2026; other restarts found it at once; cause not known yet).
             // Lightkey isn't open yet, so a replug is safe here and is picked up within a second. Only
             // ask when it's really missing: not in the first 10 seconds, which a slow start-up needs.
-            // Then a big sign in the middle of the screen says so (the panel's small text got missed),
-            // and the wait runs to 90 s so someone can get to the cable; it can also be skipped.
+            // Then a big sign in the middle of the screen says so (the panel's small text got missed).
+            // Lightkey without the box is no use (it has to be reopened once the box is back), so the
+            // wait has no end: the sign grows more urgent (`replugStage`) until the box is found or
+            // someone presses Carry on without it.
             var skipped = false
             var polls = 0, foundAtOnce = false, seen = DMXPlanes()
             var shownAt: TimeInterval?
-            let ask = DispatchWorkItem {
-                guard i < self.bootSteps.count, self.bootSteps[i].id == "dmxWait",
-                      self.bootSteps[i].state == .running else { return }
-                self.setStep(i, .running, "Not found yet: unplug the DMX box\u{2019}s USB cable and plug it back in.")
-                ReplugOverlay.shared.show { skipped = true }
-                self.diagReplugShown = true
-                shownAt = ProcessInfo.processInfo.systemUptime
-                self.updateSign()
+            var stage = ReplugStage.notYet
+            let began = ProcessInfo.processInfo.systemUptime
+            // Once a second on the main thread, while the box isn't there yet.
+            func advance() {
+                let now = replugStage(elapsed: ProcessInfo.processInfo.systemUptime - began)
+                guard now != stage else { return }
+                stage = now
+                switch now {
+                case .notYet: return
+                case .replug:
+                    setStep(i, .running, "Not found yet: unplug the DMX box\u{2019}s USB cable and plug it back in.")
+                    ReplugOverlay.shared.show { skipped = true }
+                    diagReplugShown = true
+                    shownAt = ProcessInfo.processInfo.systemUptime
+                case .attention:
+                    setStep(i, .running, "Still not found, so Lightkey waits: unplug the blue DMX box\u{2019}s USB cable and plug it back in.")
+                case .advice:
+                    setStep(i, .running, "Still not found: try the Mac\u{2019}s other USB port, or another USB cable. Lightkey waits for the box.")
+                }
+                ReplugOverlay.shared.stage = now
+                updateSign()
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: ask)
             // Both USB planes: either one listing it counts.
-            poll(for: 90, background: true, {
+            poll(for: .infinity, background: true, {
                 polls += 1
                 seen = readDMXPlanes().planes
                 if polls == 1 && seen.present { foundAtOnce = true }
                 return seen.present
-            }, stop: { skipped }, done: { ok in
-                ask.cancel()
+            }, stop: { advance(); return skipped }, done: { ok in
                 if ok { ReplugOverlay.shared.found() } else { ReplugOverlay.shared.hide() }
-                // The replug card asked a person: how it was answered, and after how long.
+                // The replug card asked a person: how it was answered, after how long, and whether
+                // it got as far as the red "needs you" stage.
                 if let shownAt {
-                    self.person("replug", ["result": .string(ok ? "found" : skipped ? "skipped" : "timeout"),
-                                           "wait_s": .double(tenths(ProcessInfo.processInfo.systemUptime - shownAt))])
+                    self.person("replug", ["result": .string(ok ? "found" : "skipped"),
+                                           "wait_s": .double(tenths(ProcessInfo.processInfo.systemUptime - shownAt)),
+                                           "alert_shown": .int(stage >= .attention ? 1 : 0)])
                 }
                 if ok {
                     self.dmxFirstSeen = Date()
@@ -5188,9 +5238,8 @@ extension Booth {
                 }
                 self.setStep(i, ok ? .done : .warn,
                              ok ? "Found on USB." + (seen.disagree ? " (\(seen.text))" : "")
-                                : skipped ? "Skipped, so Lightkey opens without it."
-                                : "Not found in 90 seconds, so Lightkey opens anyway: unplug the blue DMX box\u{2019}s USB cable and plug it back in now, and Booth Check connects it in a later step.")
-                if !ok { self.dmxSnapshot(skipped ? "dmxWait-skipped" : "dmxWait-timeout") }
+                                : "Skipped, so Lightkey opens without it.")
+                if !ok { self.dmxSnapshot("dmxWait-skipped") }
                 next()
             })
 
@@ -9609,6 +9658,8 @@ final class BootPanel {
 /// The replug sign's state: the start-up sets `found` when the DMX box is back.
 final class ReplugModel: ObservableObject {
     @Published var found = false
+    /// `.replug` when the card comes up; then `.attention` (red, pulsing backdrop) and `.advice`.
+    @Published var stage = ReplugStage.replug
     /// The plug moves only while the card is up: a hidden panel's TimelineView keeps redrawing (about
     /// 6% CPU for the rest of the session after a timed-out or skipped replug, dev Mac, Nov 2026).
     @Published var animating = false
@@ -9630,17 +9681,20 @@ struct ReplugCard: View {
                 Text("Carrying on with the start-up.").font(.system(size: 20)).foregroundStyle(.secondary)
                 Spacer(minLength: 0)
             } else {
-                Text("Unplug the USB cable from the DMX box, then plug it back in")
+                let urgent = model.stage >= .attention
+                Text(urgent ? "Booth Check needs you: the lights can\u{2019}t work until the DMX box is back"
+                            : "Unplug the USB cable from the DMX box, then plug it back in")
                     .font(.system(size: 34, weight: .bold))
+                    .foregroundStyle(urgent ? Color.red : Color.primary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                 TimelineView(.animation(minimumInterval: nil, paused: !model.animating)) { context in
                     ReplugAnimation(phase: context.date.timeIntervalSinceReferenceDate / 3.2)
                 }
                 .frame(height: 190)
-                Text("The blue ENTTEC box that runs the lights. Booth Check carries on by itself as soon as it sees it again.")
+                Text(replugCardDetail(model.stage))
                     .font(.system(size: 18))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(urgent ? Color.primary : Color.secondary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                 Button("Carry on without it") { model.skip?() }
@@ -9650,7 +9704,39 @@ struct ReplugCard: View {
         .padding(44)
         .frame(width: 700, height: 600)
         .background(RoundedRectangle(cornerRadius: 28).fill(Color(nsColor: .windowBackgroundColor)))
-        .overlay(RoundedRectangle(cornerRadius: 28).strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 28)
+            .strokeBorder(model.stage >= .attention && !model.found ? Color.red : Color.primary.opacity(0.12),
+                          lineWidth: model.stage >= .attention && !model.found ? 4 : 1))
+    }
+}
+
+/// The words under the replug card's picture, by stage.
+func replugCardDetail(_ stage: ReplugStage) -> String {
+    switch stage {
+    case .notYet, .replug:
+        return "The blue ENTTEC box that runs the lights. Booth Check carries on by itself as soon as it sees it again."
+    case .attention:
+        return "Unplug the USB cable from the blue DMX box, then plug it back in. Lightkey opens as soon as Booth Check sees the box."
+    case .advice:
+        return "Still not found? Plug the cable into the Mac\u{2019}s other USB port, or try another USB cable, pushed in firmly at both ends. Booth Check keeps waiting."
+    }
+}
+
+/// Over the replug card's dimmed backdrop: nothing at first, then from the attention stage a red that
+/// slowly swells and fades (`replugBackdropAlpha`), so someone across the room looks up. It moves only
+/// while the card is up (`animating`), like the plug.
+struct ReplugBackdrop: View {
+    @ObservedObject var model: ReplugModel
+
+    var body: some View {
+        if model.stage >= .attention && !model.found {
+            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !model.animating)) { context in
+                Color(red: 0.95, green: 0.05, blue: 0.05)
+                    .opacity(replugBackdropAlpha(context.date.timeIntervalSinceReferenceDate))
+            }
+        } else {
+            Color.clear
+        }
     }
 }
 
@@ -9756,12 +9842,23 @@ final class ReplugOverlay {
 
     var isShowing: Bool { card?.isVisible ?? false }
 
+    /// How urgent the card is (the start-up's `replugStage`); `show` starts it at `.replug`.
+    var stage: ReplugStage {
+        get { model.stage }
+        set { if model.stage != newValue { model.stage = newValue } }
+    }
+
     func show(onSkip: @escaping () -> Void) {
         guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
         model.found = false
+        model.stage = .replug
         model.animating = true
         model.skip = onSkip
-        if backdrop == nil { backdrop = dimmingBackdrop(level: .floating) }
+        if backdrop == nil {
+            let b = dimmingBackdrop(level: .floating)
+            b.contentView = NSHostingView(rootView: ReplugBackdrop(model: model))
+            backdrop = b
+        }
         if card == nil {
             let p = ClickablePanel(contentRect: NSRect(x: 0, y: 0, width: 700, height: 600),
                                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
