@@ -15,6 +15,7 @@ import AppKit
 import ApplicationServices
 import CoreMIDI
 import CryptoKit
+import IOKit
 import IOKit.ps
 import IOKit.pwr_mgt
 import SwiftUI
@@ -611,8 +612,12 @@ private func axChildren(_ element: AXUIElement) -> [AXUIElement] {
 
 /// An app's dialogs and its windows' sheets, not the show's own big window (Accessibility).
 private func axQuestions(pid: pid_t) -> [AXUIElement] {
-    let windows = axAttribute(axApp(pid), kAXWindowsAttribute) as? [AXUIElement] ?? []
-    return windows.flatMap { window -> [AXUIElement] in
+    axQuestions(in: axAttribute(axApp(pid), kAXWindowsAttribute) as? [AXUIElement] ?? [])
+}
+
+/// The dialogs among an app's windows, and the sheets on them.
+private func axQuestions(in windows: [AXUIElement]) -> [AXUIElement] {
+    windows.flatMap { window -> [AXUIElement] in
         let subrole = axAttribute(window, kAXSubroleAttribute) as? String
         if subrole == kAXDialogSubrole || subrole == kAXSystemDialogSubrole { return [window] }
         return axChildren(window).filter { axAttribute($0, kAXRoleAttribute) as? String == kAXSheetRole }
@@ -635,23 +640,29 @@ func asksToAuthenticate(pid: pid_t) -> Bool {
 /// show's window with the question and Cancel and Quit (dev Mac, Lightkey 6.0.2, 17 Oct 2026; pressing
 /// Quit there closed Lightkey cleanly). Returns whether it pressed.
 func pressQuitIfAsked(pid: pid_t, message: String, quit: String) -> Bool {
-    func collect(_ element: AXUIElement, depth: Int, texts: inout [String], buttons: inout [AXUIElement]) {
-        let role = axAttribute(element, kAXRoleAttribute) as? String
-        if role == kAXStaticTextRole {
-            texts += [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute].compactMap { axAttribute(element, $0) as? String }
-        }
-        if role == kAXButtonRole { buttons.append(element) }
-        if depth > 0 { axChildren(element).forEach { collect($0, depth: depth - 1, texts: &texts, buttons: &buttons) } }
-    }
     for question in axQuestions(pid: pid) {
-        var texts: [String] = [], buttons: [AXUIElement] = []
-        collect(question, depth: 3, texts: &texts, buttons: &buttons)
+        let (texts, buttons) = axQuestionParts(question)
         let titles = buttons.map { axAttribute($0, kAXTitleAttribute) as? String ?? "" }
         if let i = quitButton(texts: texts, buttons: titles, message: message, quit: quit) {
             return AXUIElementPerformAction(axTimed(buttons[i]), kAXPressAction as CFString) == .success
         }
     }
     return false
+}
+
+/// A sheet's or dialog's texts and buttons, three levels deep (Accessibility, read only).
+private func axQuestionParts(_ question: AXUIElement) -> (texts: [String], buttons: [AXUIElement]) {
+    var texts: [String] = [], buttons: [AXUIElement] = []
+    func collect(_ element: AXUIElement, depth: Int) {
+        let role = axAttribute(element, kAXRoleAttribute) as? String
+        if role == kAXStaticTextRole {
+            texts += [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute].compactMap { axAttribute(element, $0) as? String }
+        }
+        if role == kAXButtonRole { buttons.append(element) }
+        if depth > 0 { axChildren(element).forEach { collect($0, depth: depth - 1) } }
+    }
+    collect(question, depth: 3)
+    return (texts, buttons)
 }
 
 /// The `defaults` arguments that switch Lightkey's DontUnloadFTDIDrivers on, or remove it again: the
@@ -3474,6 +3485,8 @@ final class Booth: ObservableObject {
     /// The shutdown's timing marks (uptime) and how its apps closed.
     var shutdownMarks: [(name: String, at: Double)] = []
     var shutdownClosed: [String: DiagValue] = [:]
+    /// The shutdown's diagnostic trace while the apps close (`ShutdownTrace`); nil otherwise.
+    var shutdownTrace: ShutdownTrace?
     /// This Mac settings changed in the last 2 seconds, sent together as one settings_changed.
     var settingKeysPending: Set<String> = []
     var settingKeysWork: DispatchWorkItem?
@@ -4761,6 +4774,8 @@ extension Booth {
         watchFirstPass()
         armShutdown()
         watchPower()
+        FTDIWatch.shared.onChange = { [weak self] present in self?.ftdiChanged(present) }
+        FTDIWatch.shared.start()
         watchLightkeyLaunches()
         checkForUpdates(userInitiated: false)
         let checks = Timer(timeInterval: 15, repeats: true) { [weak self] _ in self?.tick() }
@@ -5227,6 +5242,10 @@ extension Booth {
                                            "wait_s": .double(tenths(ProcessInfo.processInfo.systemUptime - shownAt)),
                                            "alert_shown": .int(stage >= .attention ? 1 : 0)])
                 }
+                let usb = FTDIWatch.shared
+                self.diagEvent("dmx_wait", dmxWaitProps(found: ok, firstTry: foundAtOnce, waited: ProcessInfo.processInfo.systemUptime - began,
+                                                        card: shownAt != nil, planes: seen, changes: usb.changes(since: began),
+                                                        start: began, watching: usb.watching))
                 if ok {
                     self.dmxFirstSeen = Date()
                     self.dmxSeenAtStart = foundAtOnce
@@ -6472,6 +6491,16 @@ extension Booth {
 
     /// Each pass, after the start-up: logs the DMX interface going and coming back (unplugged and
     /// replugged), and takes a snapshot when the DMX rows change (at most once a minute).
+    /// The DMX box came onto USB or left it (`FTDIWatch`, the moment it happens): a line in the log on
+    /// disk, the session's `dmx_flaps`/`dmx_appeared`, and the shutdown trace. Diagnostics only.
+    func ftdiChanged(_ present: Bool) {
+        let what = present ? "DMX box (FTDI) appeared on USB" : "DMX box (FTDI) left USB"
+        diag.write("\(diskTime(Date()))  \(what) (IOKit)\n")
+        shutdownTrace?.note(what)
+        guard !closingApps else { return }
+        tallyDMXChange(&tally, present: present)
+    }
+
     func watchDMXRows(present: Bool, planes: DMXPlanes, rows: [Check]) {
         if let was = lastDMXPresent, was != present {
             if present { dmxFirstSeen = Date() }
@@ -6559,6 +6588,529 @@ extension Booth {
                                              output: saved + "\n" + summary + (found.map { "\n" + $0.line } ?? ""), status: 0), at: 0)
             }
         }
+    }
+}
+
+// MARK: - Diagnostics: the DMX box on USB, and the shutdown trace (1.35)
+//
+// Read only, for the owner's two questions after Sunday 29 Nov 2026: why the stage lights flicker while
+// the booth shuts down (Lightkey's quit question was never found and Lightkey was made to quit after
+// 15 s), and whether a DMX box missing at a start-up is a flaky cable or port, or a box that simply
+// isn't on USB. Nothing here changes what the shutdown or the start-up does, and nothing waits for it.
+
+/// The DMX box coming and going on USB, the moment it happens: IOKit tells Booth Check when an FTDI
+/// device (`IOUSBHostDevice`, idVendor 0x0403, the IOService plane) appears or goes, so a flicker too
+/// short for the 15-second checks is still seen. Its callbacks run on its own queue, `onChange` on the
+/// main thread. Costs nothing between changes.
+final class FTDIWatch {
+    static let shared = FTDIWatch()
+    struct Change: Equatable { var at: TimeInterval; var present: Bool }     // uptime
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "Booth Check FTDI watch")
+    private var port: IONotificationPortRef?
+    private var added: io_iterator_t = 0, removed: io_iterator_t = 0
+    private var devices = 0
+    private var log: [Change] = []
+    var onChange: ((Bool) -> Void)?
+
+    var watching: Bool { lock.lock(); defer { lock.unlock() }; return port != nil }
+    var present: Bool { lock.lock(); defer { lock.unlock() }; return devices > 0 }
+
+    /// The changes at or after `since` (uptime), oldest first (the newest 200 are kept).
+    func changes(since: TimeInterval) -> [Change] {
+        lock.lock(); defer { lock.unlock() }
+        return log.filter { $0.at >= since }
+    }
+
+    func start() {
+        lock.lock()
+        guard port == nil, let p = IONotificationPortCreate(kIOMainPortDefault) else { lock.unlock(); return }
+        port = p
+        lock.unlock()
+        IONotificationPortSetDispatchQueue(p, queue)
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        func matching() -> CFDictionary {
+            let d = IOServiceMatching("IOUSBHostDevice") as NSMutableDictionary
+            d["idVendor"] = IDs.ftdiVendor
+            return d as CFDictionary
+        }
+        queue.sync {
+            IOServiceAddMatchingNotification(p, kIOFirstMatchNotification, matching(), { me, it in
+                Unmanaged<FTDIWatch>.fromOpaque(me!).takeUnretainedValue().drain(it, by: 1, note: true)
+            }, me, &added)
+            drain(added, by: 1, note: false)            // what's there now; arms the notification
+            IOServiceAddMatchingNotification(p, kIOTerminatedNotification, matching(), { me, it in
+                Unmanaged<FTDIWatch>.fromOpaque(me!).takeUnretainedValue().drain(it, by: -1, note: true)
+            }, me, &removed)
+            drain(removed, by: -1, note: false)
+        }
+    }
+
+    private func drain(_ it: io_iterator_t, by step: Int, note: Bool) {
+        var n = 0
+        while case let s = IOIteratorNext(it), s != 0 { IOObjectRelease(s); n += 1 }
+        guard n > 0 else { return }
+        lock.lock()
+        let was = devices > 0
+        devices = max(0, devices + step * n)
+        let now = devices > 0
+        let changed = note && was != now
+        if changed {
+            log.append(Change(at: ProcessInfo.processInfo.systemUptime, present: now))
+            if log.count > 200 { log.removeFirst(log.count - 200) }
+        }
+        lock.unlock()
+        if changed { DispatchQueue.main.async { self.onChange?(now) } }
+    }
+}
+
+/// FTDI changes as a compact timeline in seconds from `start`: "12.3 on, 14.1 off, 20.5 on". When it's
+/// too long for one prop, the newest are kept.
+func usbTimelineText(_ changes: [FTDIWatch.Change], from start: TimeInterval, maxUnits: Int = 160) -> String {
+    var parts = changes.map { "\(tenths(max(0, $0.at - start))) \($0.present ? "on" : "off")" }
+    var s = parts.joined(separator: ", ")
+    while s.utf16.count > maxUnits, parts.count > 1 {
+        parts.removeFirst()
+        s = "\u{2026} " + parts.joined(separator: ", ")
+    }
+    return s
+}
+
+/// Which USB planes listed the DMX box: both, iousb, ioservice or none.
+func dmxPlanesTag(_ p: DMXPlanes) -> String {
+    p.usbPlane && p.servicePlane ? "both" : p.usbPlane ? "iousb" : p.servicePlane ? "ioservice" : "none"
+}
+
+/// dmx_wait's props, when the start-up's wait for the DMX box ends: found or skipped, whether the first
+/// look found it, how long it took, whether the replug card had to ask, which planes listed it, and
+/// (with the IOKit watch) how often it came and went on USB meanwhile, as a timeline.
+func dmxWaitProps(found: Bool, firstTry: Bool, waited: Double, card: Bool, planes: DMXPlanes,
+                  changes: [FTDIWatch.Change], start: TimeInterval, watching: Bool) -> [String: DiagValue] {
+    var p: [String: DiagValue] = ["result": .string(found ? "found" : "skipped"), "first_try": .int(firstTry ? 1 : 0),
+                                  "wait_s": .double(tenths(waited)), "card": .int(card ? 1 : 0),
+                                  "planes": .string(found ? dmxPlanesTag(planes) : "none")]
+    if watching {
+        p["appeared"] = .int(changes.filter(\.present).count)
+        p["vanished"] = .int(changes.filter { !$0.present }.count)
+        p["timeline"] = .string(usbTimelineText(changes, from: start))
+    }
+    return p
+}
+
+/// The DMX box coming or going on USB, into the session's tally (session_summary's `dmx_flaps`, how
+/// often it went, and `dmx_appeared`, how often it came).
+func tallyDMXChange(_ t: inout SessionTally, present: Bool) {
+    if present { t.dmxAppeared = (t.dmxAppeared ?? 0) + 1 } else { t.dmxFlaps = (t.dmxFlaps ?? 0) + 1 }
+}
+
+/// The last `n` lines of a text.
+func lastLines(_ s: String, _ n: Int) -> String {
+    s.split(separator: "\n", omittingEmptySubsequences: false).suffix(n).joined(separator: "\n")
+}
+
+/// One line of `ps -o pid=,ppid=,%cpu=,stat=,etime= -p …`: the process's parent, CPU (ps's recent
+/// average), state (R running, S sleeping, U uninterruptible wait, Z zombie…) and age.
+struct ProcSample: Equatable {
+    var pid: pid_t
+    var ppid: pid_t
+    var cpu: Double
+    var stat: String
+    var etime: String
+}
+
+let psSampleFields = "pid=,ppid=,%cpu=,stat=,etime="
+
+/// `ps -o pid=,ppid=,%cpu=,stat=,etime=` output by pid (a decimal comma counts as a point).
+func parsePsSamples(_ output: String) -> [pid_t: ProcSample] {
+    var out: [pid_t: ProcSample] = [:]
+    for line in output.split(separator: "\n") {
+        let t = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        guard t.count >= 5, let pid = pid_t(t[0]), let ppid = pid_t(t[1]),
+              let cpu = Double(t[2].replacingOccurrences(of: ",", with: ".")) else { continue }
+        out[pid] = ProcSample(pid: pid, ppid: ppid, cpu: cpu, stat: t[3], etime: t[4])
+    }
+    return out
+}
+
+/// A sheet or dialog Lightkey showed while it closed, read through Accessibility.
+struct TraceQuestion: Equatable {
+    var texts: [String]
+    var buttons: [String]
+    var isQuit: Bool        // Lightkey's own quit question, the one Booth Check presses Quit on
+    var isSave: Bool        // a question about saving
+    var text: String {
+        let words = texts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        return "\u{201C}" + (words.isEmpty ? "(no text)" : words.joined(separator: " / ")) + "\u{201D} [" + buttons.joined(separator: " | ") + "]"
+    }
+}
+
+/// Whether a question is about saving: a Save or Don't Save button, or "save" in its text.
+func isSaveQuestion(texts: [String], buttons: [String]) -> Bool {
+    buttons.contains { b in
+        let w = b.lowercased().replacingOccurrences(of: "\u{2019}", with: "'")
+        return w == "save" || w == "save\u{2026}" || w == "don't save"
+    } || texts.contains { $0.lowercased().contains("save") }
+}
+
+/// A question as the trace keeps it; `isQuit` uses the same test as the Quit press (`quitButton`).
+func traceQuestion(texts: [String], buttons: [String], message: String, quit: String) -> TraceQuestion {
+    TraceQuestion(texts: texts, buttons: buttons, isQuit: quitButton(texts: texts, buttons: buttons, message: message, quit: quit) != nil,
+                  isSave: isSaveQuestion(texts: texts, buttons: buttons))
+}
+
+/// One look at Lightkey while it closes: seconds since the quit request, the app, its windows as the
+/// window server lists them (`CGWindowListCopyWindowInfo`) and as Accessibility does, and its questions.
+struct TraceLook: Equatable {
+    var at: Double
+    var label: String
+    var running = true
+    var front = false
+    var hidden = false
+    var windows = 0                 // layer-0 (normal) windows, on or off screen
+    var onScreen = 0                // windows of any layer on screen
+    var windowList: [String] = []
+    var ax = "ok"                   // the Accessibility read: ok, or why not (cannotComplete: no answer within 1 s)
+    var axMs = 0
+    var axWindows: [String] = []
+    var fullScreen = false
+    var questions: [TraceQuestion] = []
+}
+
+/// A window server entry as the trace shows it: layer 0 on screen 1512x982 "name".
+func cgWindowText(_ w: [String: Any]) -> String {
+    let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+    let on = (w[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
+    let b = w[kCGWindowBounds as String] as? [String: Any]
+    func dim(_ k: String) -> Int { (b?[k] as? NSNumber)?.intValue ?? 0 }
+    let name = (w[kCGWindowName as String] as? String).flatMap { $0.isEmpty ? nil : "\u{201C}\($0)\u{201D}" } ?? "(no name)"
+    return "layer \(layer) \(on ? "on screen" : "off screen") \(dim("Width"))x\(dim("Height")) \(name)"
+}
+
+func traceLookText(_ l: TraceLook) -> String {
+    let head = "\(tenths(l.at)) s (\(l.label)): "
+    guard l.running else { return head + "Lightkey not running" }
+    var parts = [[l.front ? "front" : "not front", l.hidden ? "hidden" : nil, l.fullScreen ? "full screen" : nil].compactMap { $0 }.joined(separator: ", ")]
+    parts.append("window server: \(l.windows) normal window\(l.windows == 1 ? "" : "s"), \(l.onScreen) on screen"
+                 + (l.windowList.isEmpty ? "" : " (" + l.windowList.joined(separator: "; ") + ")"))
+    parts.append(l.ax == "ok" ? "Accessibility in \(l.axMs) ms: windows " + (l.axWindows.isEmpty ? "none" : l.axWindows.joined(separator: "; "))
+                              : "Accessibility: \(l.ax) after \(l.axMs) ms")
+    parts.append("questions: " + (l.questions.isEmpty ? "none"
+        : l.questions.map { $0.text + ($0.isQuit ? " (the quit question)" : $0.isSave ? " (about saving)" : "") }.joined(separator: "; ")))
+    return head + parts.joined(separator: " \u{00B7} ")
+}
+
+/// Everything the shutdown trace saw. Times are seconds since the apps began to close (`lines`), or
+/// since Lightkey was asked to quit (`looks`, the `*At` marks, `cpu`).
+struct ShutdownTraceData: Equatable {
+    struct Line: Equatable { var at: Double; var text: String }
+    var trigger = ""
+    var countdown: Double = 0
+    var accessibility = false
+    var lines: [Line] = []
+    var looks: [TraceLook] = []
+    var lightkeyOpen = false
+    var lightkeyPID: pid_t?
+    var quitAt: Double?             // since the start, when Lightkey was asked to quit
+    var pressedAt: Double?          // the rest since the quit request
+    var forcedAt: Double?
+    var lightkeyExitAt: Double?
+    var oladPID: pid_t?
+    var oladExitAt: Double?
+    var oladOrphanAt: Double?
+    var lightkeyCPUMax: Double = 0
+    var oladCPUMax: Double = 0
+    var cpu: [String] = []
+    var dmxAtStart: Bool?
+    var dmxAtEnd: Bool?
+    var usbChanges: [FTDIWatch.Change] = []
+    var midiListening = false
+    var midiBlackout: Int?
+    var midiClose: Int?
+    var blackout = "off"            // off, skipped, deck_file, deck_profile, no_listen
+    var blackoutNote = ""
+    var blackoutSends = 0
+    var blackoutReplyMs: Int?
+    var endAt: Double = 0
+    var olaTail = ""
+}
+
+/// Why Booth Check didn't press Quit on Lightkey's quit question, from what the trace saw: pressed (it
+/// did), not_open, closed_by_itself, seen_not_pressed, save_sheet, other_question, ax_unreadable
+/// (Accessibility never answered), front_no_alert (Lightkey was in front but asked nothing),
+/// not_front_no_alert (it was never in front, and Lightkey 6 only asks when it is).
+func whyNotPressed(_ d: ShutdownTraceData) -> String {
+    if !d.lightkeyOpen { return "not_open" }
+    if d.pressedAt != nil { return "pressed" }
+    if d.forcedAt == nil { return "closed_by_itself" }
+    let qs = d.looks.flatMap(\.questions)
+    if qs.contains(where: \.isQuit) { return "seen_not_pressed" }
+    if qs.contains(where: \.isSave) { return "save_sheet" }
+    if !qs.isEmpty { return "other_question" }
+    let read = d.looks.filter(\.running)
+    if !read.isEmpty && read.allSatisfy({ $0.ax != "ok" }) { return "ax_unreadable" }
+    return read.contains(where: \.front) ? "front_no_alert" : "not_front_no_alert"
+}
+
+/// How long olad outlived Lightkey: 0 when it went first or with it; up to the trace's end if it was
+/// still running then. -1 without a Lightkey exit or an olad.
+func oladLingered(_ d: ShutdownTraceData) -> Double {
+    guard d.oladPID != nil, let lk = d.lightkeyExitAt else { return -1 }
+    let end = d.oladExitAt ?? (d.endAt - (d.quitAt ?? 0))
+    return tenths(max(0, end - lk))
+}
+
+/// The DMX box on USB at the trace's start and end, and how often it changed: "on>on", "on>off 1
+/// change", "unwatched".
+func dmxTraceTag(_ d: ShutdownTraceData) -> String {
+    func w(_ b: Bool?) -> String { b.map { $0 ? "on" : "off" } ?? "unwatched" }
+    guard d.dmxAtStart != nil || d.dmxAtEnd != nil else { return "unwatched" }
+    let n = d.usbChanges.count
+    return "\(w(d.dmxAtStart))>\(w(d.dmxAtEnd))" + (n == 0 ? "" : " \(n) change\(n == 1 ? "" : "s")")
+}
+
+/// shutdown_trace's props: 21, so with seq and launch, and `at`/`late_h` on a late send, it stays
+/// inside the 25 a log_chunk proves the server takes. -1 = not seen or not measured; olad_exit_s -1 =
+/// olad still running at the end of the trace.
+func shutdownTraceProps(_ d: ShutdownTraceData) -> [String: DiagValue] {
+    let first = d.looks.first(where: \.running)
+    let qs = d.looks.flatMap(\.questions)
+    var distinct: [String] = []
+    for q in qs where !distinct.contains(q.text) { distinct.append(q.text) }
+    let failed = d.looks.filter { $0.running && $0.ax != "ok" }
+    func flag(_ b: Bool?) -> DiagValue { .int(b.map { $0 ? 1 : 0 } ?? -1) }
+    // 21 props; see the doc comment before adding one.
+    return ["trigger": .string(d.trigger),
+            "lk_front_at_quit": flag(first?.front), "lk_fullscreen": flag(first?.fullScreen),
+            "quit_alert_seen": .int(qs.contains(where: \.isQuit) ? 1 : 0), "save_sheet_seen": .int(qs.contains(where: \.isSave) ? 1 : 0),
+            "questions": .string(distinct.joined(separator: "; ")), "why_not_pressed": .string(whyNotPressed(d)),
+            "lightkey_windows_max": .int(d.looks.map(\.windows).max() ?? -1), "lightkey_onscreen_max": .int(d.looks.map(\.onScreen).max() ?? -1),
+            "ax": .string(failed.isEmpty ? (d.looks.isEmpty ? "none" : "ok") : "\(failed[0].ax) x\(failed.count)"),
+            "lk_cpu_max": .double(d.lightkeyPID == nil ? -1 : d.lightkeyCPUMax), "lk_exit_s": .double(d.lightkeyExitAt.map(tenths) ?? -1),
+            "olad_cpu_max": .double(d.oladPID == nil ? -1 : d.oladCPUMax), "olad_exit_s": .double(d.oladExitAt.map(tenths) ?? -1),
+            "olad_lingered_s": .double(oladLingered(d)), "olad_orphaned": .int(d.oladOrphanAt == nil ? 0 : 1),
+            "dmx": .string(dmxTraceTag(d)),
+            "midi_out_blackout": .int(d.midiBlackout ?? -1), "midi_out_during_close": .int(d.midiClose ?? -1),
+            "bo_source": .string(d.blackout), "bo_reply_ms": .int(d.blackoutReplyMs ?? -1)]
+}
+
+/// The trace as text: the Log, the log on disk and the `shutdown` log_chunk incident.
+func shutdownTraceText(_ d: ShutdownTraceData) -> String {
+    func yes(_ b: Bool?) -> String { b.map { $0 ? "yes" : "no" } ?? "not watched" }
+    let q = d.quitAt ?? 0
+    var out = ["Booth Check shutdown trace: trigger \(d.trigger), countdown \(tenths(d.countdown)) s. Times from when the apps began to close; Lightkey's from its quit request (+\(tenths(q)) s).",
+               "Accessibility allowed: \(d.accessibility ? "yes" : "no"). Lightkey: " + (d.lightkeyPID.map { "pid \($0)" } ?? (d.quitAt == nil ? "not reached" : "not open"))
+                + ". olad: " + (d.oladPID.map { "pid \($0)" } ?? "none") + ".",
+               "DMX box on USB at the start: \(yes(d.dmxAtStart)); at the end: \(yes(d.dmxAtEnd)); changes: "
+                + (d.usbChanges.isEmpty ? "none" : usbTimelineText(d.usbChanges, from: 0, maxUnits: 2000)) + ".",
+               "Lightkey Output: " + (d.midiListening ? "\(d.midiBlackout.map(String.init) ?? "-") messages during the Blackout, \(d.midiClose.map(String.init) ?? "-") while Lightkey closed." : "not listened to."),
+               "Blackout: \(d.blackout)" + (d.blackoutNote.isEmpty ? "" : ", \(d.blackoutNote), \(d.blackoutSends) send\(d.blackoutSends == 1 ? "" : "s")")
+                + (d.blackoutReplyMs.map { ", first reply \($0) ms after a send" } ?? "") + ".",
+               "", "Timeline"]
+    out += d.lines.map { "  +\(tenths($0.at)) s  \($0.text)" }
+    out += ["", "Lightkey while it closed (seconds since the quit request)"]
+    out += d.looks.isEmpty ? ["  (no looks)"] : d.looks.map { "  " + traceLookText($0) }
+    out += ["", "ps every 0.5 s (seconds since the quit request: Lightkey %cpu state, olad %cpu state)"]
+    out += d.cpu.isEmpty ? ["  (none)"] : d.cpu.map { "  " + $0 }
+    let p = shutdownTraceProps(d)
+    out += ["", "Summary: " + p.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value.text)" }.joined(separator: " "),
+            "", "~/Library/Logs/Lightkey OLA.log, last 40 lines", d.olaTail.isEmpty ? "(empty)" : d.olaTail]
+    return out.joined(separator: "\n") + "\n"
+}
+
+/// Lightkey's windows and questions through Accessibility, for the shutdown trace. Read only: it never
+/// presses anything (the Quit press stays in `pressQuitIfAsked`). Off the main thread.
+func traceAccessibility(pid: pid_t, message: String, quit: String) -> (result: String, ms: Int, windows: [String], fullScreen: Bool, questions: [TraceQuestion]) {
+    let started = Date()
+    func ms() -> Int { Int(Date().timeIntervalSince(started) * 1000) }
+    var value: CFTypeRef?
+    let r = AXUIElementCopyAttributeValue(axApp(pid), kAXWindowsAttribute as CFString, &value)
+    guard r == .success, let windows = value as? [AXUIElement] else { return (axErrorName(r), ms(), [], false, []) }
+    var full = false
+    let titles = windows.map { w -> String in
+        let fs = (axAttribute(w, "AXFullScreen") as? Bool) ?? false
+        let minimised = (axAttribute(w, kAXMinimizedAttribute) as? Bool) ?? false
+        if fs { full = true }
+        return "\u{201C}\(axAttribute(w, kAXTitleAttribute) as? String ?? "")\u{201D} \(axAttribute(w, kAXSubroleAttribute) as? String ?? "?")"
+            + (fs ? " full screen" : "") + (minimised ? " minimised" : "")
+    }
+    let questions = axQuestions(in: windows).map { q -> TraceQuestion in
+        let parts = axQuestionParts(q)
+        return traceQuestion(texts: parts.texts, buttons: parts.buttons.map { axAttribute($0, kAXTitleAttribute) as? String ?? "" },
+                             message: message, quit: quit)
+    }
+    return ("ok", ms(), titles, full, questions)
+}
+
+func axErrorName(_ e: AXError) -> String {
+    switch e {
+    case .success: return "ok"
+    case .cannotComplete: return "cannotComplete"
+    case .apiDisabled: return "apiDisabled"
+    case .noValue: return "noValue"
+    case .invalidUIElement: return "invalidUIElement"
+    case .attributeUnsupported: return "attributeUnsupported"
+    case .notImplemented: return "notImplemented"
+    default: return "error \(e.rawValue)"
+    }
+}
+
+/// The shutdown trace while it runs (`Booth.shutdownTrace`): notes from the main thread, and, from
+/// Lightkey's quit request, `ps` every 0.5 s (Lightkey and olad: CPU, state, the moment each exits)
+/// and a full look at 0, 1, 3, 6, 10, 14 and 14.8 s (just before the force-quit at 15 s), each on its
+/// own queue. Everything goes into `data` under a lock, so reading it never waits for a look.
+final class ShutdownTrace {
+    private let lock = NSLock()
+    private var data = ShutdownTraceData()
+    private let t0 = ProcessInfo.processInfo.systemUptime
+    private var quitUptime: TimeInterval?
+    private var stopped = false
+    private var oladAliveAtFinish = false
+    private var blackoutSentAt: TimeInterval?
+    private var midiMark = 0
+    private let pollQueue = DispatchQueue(label: "Booth Check shutdown trace ps")
+    private let lookQueue = DispatchQueue(label: "Booth Check shutdown trace looks")
+    static let lookTimes: [Double] = [0, 1, 3, 6, 10, 14, lightkeyForceQuitAfter - 0.2]
+
+    init(trigger: String, countdown: Double) {
+        data.trigger = trigger
+        data.countdown = countdown
+        data.accessibility = AXIsProcessTrusted()
+        data.dmxAtStart = FTDIWatch.shared.watching ? FTDIWatch.shared.present : nil
+        data.midiListening = LightkeyOutputWatch.shared.listening
+    }
+
+    private var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    private func update(_ f: (inout ShutdownTraceData) -> Void) { lock.lock(); f(&data); lock.unlock() }
+    private var midiCount: Int { LightkeyOutputWatch.shared.now().messages }
+
+    func note(_ text: String) {
+        let at = uptime - t0
+        update { $0.lines.append(.init(at: at, text: text)) }
+    }
+
+    // The Blackout (main thread).
+    func blackoutSkipped(_ how: String) { update { $0.blackout = how } }
+    func blackoutStarted(note: MIDINote, from: String) {
+        midiMark = midiCount
+        update { $0.blackout = from.contains(".deck.json") ? "deck_file" : "deck_profile"; $0.blackoutNote = note.text }
+    }
+    func blackoutSent() {
+        blackoutSentAt = uptime
+        update { $0.blackoutSends += 1 }
+    }
+    func blackoutReply(_ text: String) {
+        let ms = blackoutSentAt.map { Int((uptime - $0) * 1000) }
+        update { d in if d.blackoutReplyMs == nil { d.blackoutReplyMs = ms } }
+        note("Lightkey Output: \(text)" + (ms.map { ", \($0) ms after the send" } ?? ""))
+    }
+    func blackoutEnded() {
+        let n = midiCount - midiMark
+        update { $0.midiBlackout = n }
+    }
+
+    // Lightkey (main thread for these three).
+    func lightkeyQuitRequested(pid: pid_t?, words: (message: String, quit: String)) {
+        let now = uptime
+        quitUptime = now
+        midiMark = midiCount
+        update { $0.quitAt = now - self.t0; $0.lightkeyOpen = pid != nil; $0.lightkeyPID = pid }
+        note(pid.map { "Lightkey (pid \($0)) asked to quit" } ?? "Lightkey isn\u{2019}t open")
+        pollQueue.async { self.findOlad(lightkey: pid); self.poll() }
+        guard let pid else { return }
+        for t in Self.lookTimes {
+            lookQueue.asyncAfter(deadline: .now() + t) { self.look(pid, label: t == 0 ? "the quit request" : t == Self.lookTimes.last ? "just before the force-quit" : "\(Int(t)) s", words: words) }
+        }
+    }
+    func lightkeyPressed() { let t = sinceQuit; update { $0.pressedAt = t } }
+    func lightkeyForced() { let t = sinceQuit; update { $0.forcedAt = t }; note("Lightkey made to quit (force)") }
+    private var sinceQuit: Double { uptime - (quitUptime ?? uptime) }
+
+    private func findOlad(lightkey: pid_t?) {
+        let procs = parsePs(shell("/bin/ps", psDMXArgs, timeout: 3).out)
+        let olads = procs.filter(\.isOlad)
+        guard let olad = olads.first(where: { $0.ppid == lightkey }) ?? olads.first else { return note("No olad running") }
+        update { $0.oladPID = olad.pid }
+        note("olad pid \(olad.pid), parent \(olad.ppid)\(olad.ppid == lightkey ? " (Lightkey)" : ""), running \(olad.etime)" + (olads.count > 1 ? "; \(olads.count) olads" : ""))
+    }
+
+    /// Every 0.5 s while Lightkey or olad runs, for at most 40 s from the quit request, or until `stop`.
+    private func poll() {
+        lock.lock()
+        let lk = data.lightkeyExitAt == nil ? data.lightkeyPID : nil, olad = data.oladExitAt == nil ? data.oladPID : nil
+        let done = stopped
+        lock.unlock()
+        let pids = [lk, olad].compactMap { $0 }
+        guard !done, !pids.isEmpty, sinceQuit < 40 else { return }
+        let s = parsePsSamples(shell("/bin/ps", ["-o", psSampleFields, "-p", pids.map { String($0) }.joined(separator: ",")], timeout: 3).out)
+        let t = tenths(sinceQuit)
+        var notes: [String] = []
+        update { d in
+            func cell(_ pid: pid_t?) -> String { pid.map { s[$0].map { "\($0.cpu) \($0.stat)" } ?? "gone" } ?? "-" }
+            d.cpu.append("\(t)  lightkey \(cell(lk))  olad \(cell(olad))")
+            if d.cpu.count > 90 { d.cpu.removeFirst() }
+            if let lk {
+                if let p = s[lk] { d.lightkeyCPUMax = max(d.lightkeyCPUMax, p.cpu) } else { d.lightkeyExitAt = t; notes.append("Lightkey exited") }
+            }
+            if let olad {
+                if let p = s[olad] {
+                    d.oladCPUMax = max(d.oladCPUMax, p.cpu)
+                    if p.ppid == 1, d.oladOrphanAt == nil { d.oladOrphanAt = t; notes.append("olad left without its parent (now launchd)") }
+                } else { d.oladExitAt = t; notes.append("olad exited") }
+            }
+        }
+        notes.forEach(note)
+        pollQueue.asyncAfter(deadline: .now() + 0.5) { self.poll() }
+    }
+
+    private func look(_ pid: pid_t, label: String, words: (message: String, quit: String)) {
+        lock.lock()
+        let skip = stopped || data.lightkeyExitAt != nil
+        lock.unlock()
+        guard !skip else { return }
+        var l = TraceLook(at: sinceQuit, label: label)
+        let app = NSRunningApplication(processIdentifier: pid)
+        l.running = app.map { !$0.isTerminated } ?? false
+        if l.running {
+            l.front = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+            l.hidden = app?.isHidden ?? false
+            let cg = (CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? [])
+                .filter { ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid }
+            func layer(_ w: [String: Any]) -> Int { (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0 }
+            func on(_ w: [String: Any]) -> Bool { (w[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false }
+            l.windows = cg.filter { layer($0) == 0 }.count
+            l.onScreen = cg.filter(on).count
+            l.windowList = cg.filter { layer($0) == 0 || on($0) }.prefix(6).map(cgWindowText)
+            let ax = traceAccessibility(pid: pid, message: words.message, quit: words.quit)
+            (l.ax, l.axMs, l.axWindows, l.fullScreen, l.questions) = ax
+        }
+        update { $0.looks.append(l) }
+    }
+
+    /// At the end of Lightkey's close (main thread, never waits): what's known now, with the end state
+    /// and olad's log. The ps watch goes on until `stop` (olad may outlive Lightkey).
+    func finish(olaTail: String) -> ShutdownTraceData {
+        let n = midiCount - midiMark, at = uptime - t0
+        let watch = FTDIWatch.shared
+        let usb = watch.changes(since: t0).map { FTDIWatch.Change(at: $0.at - t0, present: $0.present) }
+        lock.lock()
+        defer { lock.unlock() }
+        data.endAt = at
+        data.dmxAtEnd = watch.watching ? watch.present : nil
+        data.usbChanges = usb
+        if quitUptime != nil, data.midiListening { data.midiClose = n }
+        data.olaTail = olaTail
+        oladAliveAtFinish = data.oladPID != nil && data.oladExitAt == nil
+        data.looks.sort { $0.at < $1.at }
+        return data
+    }
+
+    /// Stops the watch: the data now, and whether olad was still running at `finish`.
+    func stop() -> (data: ShutdownTraceData, oladAliveAtFinish: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        stopped = true
+        data.endAt = uptime - t0
+        return (data, oladAliveAtFinish)
     }
 }
 
@@ -6713,6 +7265,8 @@ extension Booth {
         guard shuttingDown, !closingApps else { return }
         closingApps = true
         countdownTimer?.invalidate()
+        shutdownTrace = ShutdownTrace(trigger: shutdownTrigger(shutdownReason),
+                                      countdown: ProcessInfo.processInfo.systemUptime - (shutdownMarks.first?.at ?? 0))
         markShutdown("countdown")
         quitOtherApps {
             self.markShutdown("other_apps")
@@ -6750,6 +7304,7 @@ extension Booth {
                                 destinations: midi.destinationNames(), sources: midi.sourceNames(), source: source)
         guard case .send(let note, let from) = plan else {
             if case .skip(let why) = plan { logShutdown("black out the stage", "Skipped: \(why)", status: nil) }
+            shutdownTrace?.blackoutSkipped("skipped")
             return done()
         }
         SignOverlay.shared.present(.shuttingDown, banner: false, step: "Turning the stage lights off\u{2026}")
@@ -6758,15 +7313,19 @@ extension Booth {
             guard !finished, let r = cueReply(word, for: note) else { return }
             replies.append(r)
             heard.append("\(midiBytesText(word)) (\(r == .on ? "on" : "off"))")
+            self.shutdownTrace?.blackoutReply(heard.last ?? "")
         }
         guard let stop else {
             logShutdown("black out the stage", "Skipped: Booth Check couldn\u{2019}t listen to \u{201C}\(IDs.lightkeyMIDIOutput)\u{201D}, and doesn\u{2019}t send Blackout blind.", status: 1)
+            shutdownTrace?.blackoutSkipped("no_listen")
             return done()
         }
+        shutdownTrace?.blackoutStarted(note: note, from: from)
         func send() -> Bool {
             sends += 1
             replies = []
             sentAt = Date()
+            shutdownTrace?.blackoutSent()
             let r = midi.sendNoteOn(note, to: IDs.lightkeyMIDIInput)
             logShutdown("black out the stage", "Send \(sends): \(r.detail) The note is \(from).", status: r.ok ? 0 : 1)
             return r.ok
@@ -6774,6 +7333,7 @@ extension Booth {
         func finish(_ outcome: String, on: Bool?, status: Int32?) {
             finished = true
             stop()
+            shutdownTrace?.blackoutEnded()
             logShutdown("black out the stage", outcome + (heard.isEmpty ? "" : " Heard from Lightkey: " + heard.joined(separator: ", ") + "."), status: status)
             diagEvent("shutdown_blackout", ["sends": .int(sends), "on": .string(on.map { $0 ? "yes" : "no" } ?? "unknown")])
             guard on != false, sends > 0 else { return done() }
@@ -6844,8 +7404,11 @@ extension Booth {
         close(IDs.streamDeck, name: "Stream Deck", forceAfter: 5) { _ in
             self.markShutdown("stream_deck")
             SignOverlay.shared.present(.shuttingDown, banner: false, step: "Closing Lightkey\u{2026}")
+            let lightkey = runningApp(IDs.lightkey)
+            self.shutdownTrace?.lightkeyQuitRequested(pid: lightkey?.processIdentifier, words: lightkeyQuitWords(lightkey?.bundleURL))
             self.close(IDs.lightkey, name: "Lightkey", forceAfter: lightkeyForceQuitAfter) { closed in
                 self.markShutdown("lightkey")
+                self.finishShutdownTrace()
                 guard closed else {
                     return self.stayOn("Lightkey didn\u{2019}t close, even when made to quit, so Booth Check stopped there. Shut down from the Apple menu.")
                 }
@@ -6858,6 +7421,7 @@ extension Booth {
                 let shutDownNow = {
                     guard !went else { return }
                     went = true
+                    self.endShutdownTrace()
                     self.diag.markCleanExit("the booth shuts down")
                     self.askMacOSToShutDown()
                 }
@@ -6914,6 +7478,7 @@ extension Booth {
             if running, !pressed, !forced, let words,
                apps.contains(where: { pressQuitIfAsked(pid: $0.processIdentifier, message: words.message, quit: words.quit) }) {
                 pressed = true
+                if logAs == "Shut down" { shutdownTrace?.lightkeyPressed() }
                 logShutdown("close \(name)", "\(name) asked \u{201C}\(words.message)\u{201D}, so Booth Check pressed \(words.quit).", status: 0)
             }
             switch quitNext(running: running, waited: Date().timeIntervalSince(started), forceAfter: forceAfter) {
@@ -6933,6 +7498,7 @@ extension Booth {
             case .force:
                 if !forced {
                     forced = true
+                    if logAs == "Shut down" && bundleID == IDs.lightkey { shutdownTrace?.lightkeyForced() }
                     apps.forEach { $0.forceTerminate() }
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) { look() }
@@ -6946,6 +7512,7 @@ extension Booth {
     }
 
     private func stayOn(_ note: String) {
+        endShutdownTrace()
         closingApps = false
         shuttingDown = false
         SignOverlay.shared.stayedOn(note)
@@ -6963,7 +7530,41 @@ extension Booth {
         changes.insert(LogEntry(title: "\(prefix): \(what)", language: prefix, code: what, output: output, status: status), at: 0)
         if prefix == "Shut down" {
             diagEvent("shutdown", ["reason": .string("\(shutdownReason)"), "step": .string(what), "detail": .string(output)])
+            shutdownTrace?.note("\(what): \(output)")
         }
+    }
+
+    /// The end of Lightkey's close: the trace as shutdown_trace (props), the `shutdown` incident
+    /// (log_chunk) and one Log entry, all queued ahead of the last send before macOS shuts down. Reads
+    /// only olad's log (its last 40 lines); never waits for the trace's own reads.
+    func finishShutdownTrace() {
+        guard let trace = shutdownTrace else { return }
+        let ola = fileTail(olaLogPath, maxBytes: 16_000).map { lastLines(String(decoding: $0, as: UTF8.self), 40) } ?? "(no file at \(olaLogPath))"
+        let d = trace.finish(olaTail: ola)
+        let text = shutdownTraceText(d)
+        diagEvent("shutdown_trace", shutdownTraceProps(d))
+        changes.insert(LogEntry(title: "Shut down: trace (diagnostics, read only)", language: "Shut down",
+                                code: "ps -o \(psSampleFields) -p <Lightkey>,<olad> every 0.5 s; CGWindowListCopyWindowInfo and Accessibility (read only) at "
+                                    + ShutdownTrace.lookTimes.map { "\(tenths($0))" }.joined(separator: ", ") + " s; IOKit FTDI watch; tail -40 ~/Library/Logs/Lightkey OLA.log",
+                                output: text, status: nil), at: 0)
+        diag.incident("shutdown", capText(text, maxBytes: 12_000))
+    }
+
+    /// Just before macOS is asked to shut down (or the Mac stays on): the trace stops. If olad was still
+    /// running when Lightkey's close ended, what became of it goes as shutdown_olad (queued after the
+    /// last send when the Mac goes off, so it's sent at the next launch).
+    func endShutdownTrace() {
+        guard let trace = shutdownTrace else { return }
+        shutdownTrace = nil
+        let (d, aliveAtFinish) = trace.stop()
+        guard aliveAtFinish else { return }
+        let at = tenths(d.endAt - (d.quitAt ?? 0))
+        diagEvent("shutdown_olad", ["olad": .string(d.oladExitAt == nil ? "still_running" : "exited"), "olad_exit_s": .double(d.oladExitAt.map(tenths) ?? -1),
+                                    "olad_lingered_s": .double(oladLingered(d)), "orphaned": .int(d.oladOrphanAt == nil ? 0 : 1), "at_s": .double(at)])
+        changes.insert(LogEntry(title: "Shut down: olad after Lightkey closed (diagnostics)", language: "Shut down", code: "ps -o \(psSampleFields) -p <olad>",
+                                output: d.oladExitAt.map { "olad exited \(tenths($0)) s after Lightkey was asked to quit." }
+                                    ?? "olad (pid \(d.oladPID ?? 0)) was still running \(at) s after Lightkey was asked to quit, as macOS was asked to shut down.",
+                                status: nil), at: 0)
     }
 
     /// Quits Lightkey the shutdown's way, with no one needed (see `close`), for a restart: the DMX
@@ -7707,6 +8308,8 @@ struct SessionTally: Codable, Equatable {
     var startupReady: Bool?
     var startupSeconds: Double?
     var people = 0                  // person events this session
+    var dmxFlaps: Int?              // the DMX box left USB (IOKit; not while the shutdown closes the apps)
+    var dmxAppeared: Int?           // … and came onto it. Optional, so older session.json files still load
     var rows: [String: RowTally] = [:]
     var ended: String?              // how it ended, once it did
     var sent = false                // its summary is queued
@@ -7812,6 +8415,7 @@ func sessionSummaryProps(_ t: SessionTally, at: Double, ended: String) -> [Strin
             "startup_s": .int(Int((t.startupSeconds ?? 0).rounded())), "passes": .int(t.passes),
             "rows": .int(t.rows.count), "rows_ok": .int(t.rows.count - bad.count), "rows_bad": .int(bad.count),
             "bad_at_end": .int(bad.filter { $0.badSince != nil }.count), "people": .int(t.people),
+            "dmx_flaps": .int(t.dmxFlaps ?? 0), "dmx_appeared": .int(t.dmxAppeared ?? 0),
             "bad_rows": .string(bad.map(\.id).sorted().joined(separator: ","))]
 }
 
@@ -8445,7 +9049,7 @@ extension Booth {
                                           stack: gist.stack, severity: "fatal", kind: "crash", session: crashed, time: at)
                 } else {
                     self.diag.recordError("UncleanExit", "Booth Check\u{2019}s last run ended without quitting (a power cut, a force quit, or a crash without a readable report). " + prev.detail,
-                                          stack: prev.tail.split(separator: "\n", omittingEmptySubsequences: false).suffix(40).joined(separator: "\n"),
+                                          stack: lastLines(prev.tail, 40),
                                           severity: "error", kind: "unhandled", session: crashed, time: when)
                 }
             }

@@ -527,9 +527,12 @@ in This Mac. Both keep every step in the Log.
 | `shutdown` | each shutdown step | `reason`, `step`, `detail` |
 | `shutdown_blackout`, `apps_quit_at_shutdown` | the Blackout, other apps closing | `sends`, `on`; `apps`, `stayed` |
 | `shutdown_done` | the apps closed (or it stayed on) | `trigger` (menu, weekly_time, power_off), `result` (shutting_down, stayed_on), `countdown_s`, `other_apps_s`, `blackout_s`, `stream_deck_s`, `lightkey_s`, `total_s`, `lightkey_forced`, `lightkey_quit_pressed`, `stream_deck_forced` |
+| `shutdown_trace` | Lightkey's close ends (just before `shutdown_done`) | what the trace saw while the apps closed (below). -1 = not seen or not measured. `trigger`; `lk_front_at_quit`, `lk_fullscreen` (at the quit request); `quit_alert_seen`, `save_sheet_seen`, `questions` (every sheet or dialog seen: its text and buttons); `why_not_pressed` (pressed, not_open, closed_by_itself, seen_not_pressed, save_sheet, other_question, ax_unreadable, front_no_alert, not_front_no_alert: Lightkey 6 only asks when it's in front); `lightkey_windows_max` (normal windows), `lightkey_onscreen_max`; `ax` (ok, or the Accessibility error and how many looks had it: `cannotComplete` = Lightkey didn't answer within 1 s); `lk_cpu_max`, `lk_exit_s` (seconds from the quit request); `olad_cpu_max`, `olad_exit_s` (-1 = still running when the trace was sent), `olad_lingered_s` (how long it outlived Lightkey), `olad_orphaned` (its parent became launchd); `dmx` (the box on USB at the start and the end, and changes: `on>on`, `on>off 1 change`, `unwatched`); `midi_out_blackout`, `midi_out_during_close` (note/CC messages on Lightkey Output: was Lightkey still changing cues?); `bo_source` (off, skipped, no_listen, deck_file, deck_profile), `bo_reply_ms` (send to Lightkey's first report) |
+| `shutdown_olad` | macOS is asked to shut down, only if olad was still running when Lightkey's close ended | `olad` (exited, still_running), `olad_exit_s`, `olad_lingered_s`, `orphaned`, `at_s`. Queued after the last send, so it arrives with the next launch |
+| `dmx_wait` | the start-up's wait for the DMX box ends | `result` (found, skipped), `first_try`, `wait_s`, `card` (the replug card came up), `planes` (both, iousb, ioservice, none), and from the IOKit watch `appeared`, `vanished`, `timeline` (seconds from the wait's start: "12.3 on, 14.1 off, 20.5 on") |
 | `update` | each update step | `from`, `to`, `step`, `result` |
 | `app_quit` | the session ends | `reason` (quit, menu_quit, update, mac_logout_or_shutdown, shutdown_menu/_weekly_time/_power_off), `session_s`, `startup`, `problems_now`, `people` |
-| `session_summary` | with app_quit (or at the next launch) | `ended`, `session_s`, `launch_how`, `started`, `startup` (ready, not_ready, none), `startup_s`, `startups`, `rows`, `rows_ok` (never warn or fail), `rows_bad`, `bad_at_end`, `bad_rows`, `people`, `passes`, `version` |
+| `session_summary` | with app_quit (or at the next launch) | `ended`, `session_s`, `launch_how`, `started`, `startup` (ready, not_ready, none), `startup_s`, `startups`, `rows`, `rows_ok` (never warn or fail), `rows_bad`, `bad_at_end`, `bad_rows`, `people`, `passes`, `version`, `dmx_flaps` (times the DMX box left USB this session, counted the moment it happens, not while the shutdown closes the apps), `dmx_appeared` (times it came onto USB) |
 | `session_row` | one per row that was ever warn or fail | `check`, `title`, `worst`, `bad_s`, `share_pct` (of the session), `whole` (never OK all session), `bad_at_end`, `spells`, `first_bad_s`, `fix_clicks`, `muted`, `cleared_by` (`still_bad` if so), `ended` |
 | `log_chunk` | an incident's scrubbed log | `incident`, `part`, `parts`, `t00`… |
 
@@ -558,6 +561,26 @@ in This Mac. Both keep every step in the Log.
 | `DeckProfileRestoreFailed` | error, handled | a damaged Stream Deck profile couldn't be put back, or broke again | the same |
 | `StreamDeckRestoreDialog` | error, handled | Stream Deck is asking whether to restore its backup | the same |
 | `CheckFailed:<row id>` | error, handled | a row red (not orange) over a minute outside a start-up: the same moment as its `log_chunk` incident | the same |
+
+  **The shutdown trace** (1.35, diagnostics only: the shutdown does exactly what it did before, and
+  nothing waits for the trace). From when the apps begin to close, every shutdown step goes on a
+  timeline with its time; from Lightkey's quit request, `ps -o pid=,ppid=,%cpu=,stat=,etime=` reads
+  Lightkey and olad every 0.5 s (their CPU and state, the moment each exits, olad losing its parent),
+  and at 0, 1, 3, 6, 10, 14 and 14.8 s (just before the force-quit) a look at Lightkey: front, hidden,
+  full screen, its windows as the window server lists them (`CGWindowListCopyWindowInfo`) and through
+  Accessibility, and any sheet or dialog with its text and buttons, read only (only the existing Quit
+  press presses anything). Also the DMX box on USB at the start and end and any change meanwhile, how
+  many messages Lightkey sent on Lightkey Output during the Blackout and while it closed, the Blackout's
+  source, sends and reply time, and the last 40 lines of `~/Library/Logs/Lightkey OLA.log`. It runs on
+  its own threads, for at most 40 s. When Lightkey's close ends, `shutdown_trace` (props), the trace's
+  text as the `shutdown` log_chunk incident (at most 12 KB, about 4 events) and the same text in the
+  Log ("Shut down: trace") go into the queue ahead of the last send, which has up to 4 seconds before
+  macOS is asked to shut down; whatever doesn't get out in time stays in the queue and goes after the
+  next launch's start-up (one over 20 hours old goes with the send time, its real time in `at`).
+  **The DMX box on USB:** IOKit tells Booth Check the moment an FTDI device appears on USB or goes
+  (`IOUSBHostDevice`, idVendor 0x0403, the IOService plane), so a flicker shorter than the 15-second
+  checks is still seen: a line in the log on disk each time, `dmx_flaps`/`dmx_appeared` on
+  session_summary, and `dmx_wait`'s timeline at a start-up.
 
   Start-ups aren't counted in the session's rows (rows are red while apps open), nor the shutdown
   once it closes the apps. A shutdown that stops and leaves the Mac on can send a second summary for
