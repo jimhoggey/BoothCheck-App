@@ -76,7 +76,7 @@ expect("a start-up or shutdown under way: not yet", power(ac: false, outage: tru
 
 expect("button: a 10-second warning", shutdownWarning(.button) == 10)
 expect("set time: 5 minutes", shutdownWarning(.timed) == 300)
-expect("power off: 1 minute", shutdownWarning(.powerOff) == 60)
+expect("power off: 30 seconds", shutdownWarning(.powerOff) == 30)
 expect("power off: the sign says why, and how to stop it", shutdownWhy(.powerOff).contains("power") && shutdownWhy(.powerOff).contains("Plug"),
        shutdownWhy(.powerOff))
 expect("set time: the sign says why", shutdownWhy(.timed).contains("set time"), shutdownWhy(.timed))

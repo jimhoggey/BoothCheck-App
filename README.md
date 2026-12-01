@@ -181,7 +181,7 @@ runs, each with a switch. Switching an app on switches on every check that belon
 | **Stays on for services** | checks the charger, sleep, Low Power Mode, starting from the charger, macOS updates, and what opens at login |
 | **Start the show when the Mac starts** | opens the apps above at login, in order, instead of macOS login items doing it all at once; the switch's description says exactly what it will open |
 | **Shut down by itself** | at the days and time set under it (Sundays at 1 pm to start with), shuts the booth down if nobody has: see [Shut down the booth](#shut-down-the-booth). Off until switched on |
-| **Shut down when the power goes off** | MacBooks only: when the charger loses power, shuts the booth down after a 1-minute warning (see [Shut down the booth](#shut-down-the-booth)). Off until switched on. With the lid closed it also needs **Keeps running with the lid closed** (Power & sleep) |
+| **Shut down when the power goes off** | MacBooks only: when the charger loses power, shuts the booth down after a 30-second warning (see [Shut down the booth](#shut-down-the-booth)). Off until switched on. With the lid closed it also needs **Keeps running with the lid closed** (Power & sleep) |
 | **Black out the stage first** | with Lightkey on: every shutdown sends the show's Blackout to Lightkey before it closes, so the stage lights don't flicker as it stops (see [Shut down the booth](#shut-down-the-booth)). The description says which note it will send and where that came from, or why it can't. Off until switched on |
 
 So a ProPresenter Mac is: ProPresenter on, Lightkey and Stream Deck off, stays on, start at login.
@@ -458,7 +458,7 @@ read only, counting MIDI note and control messages, never clock), it doesn't cou
 treats that as Not yet, asks again in half an hour, and says why in the Log.
 
 **Shut down when the power goes off** (in This Mac, MacBooks only) does the same when the charger
-loses power while Booth Check is running: a **1-minute** countdown, which stops by itself if the power
+loses power while Booth Check is running: a **30-second** countdown, which stops by itself if the power
 comes back (a bumped plug), or with **Not yet** (then it doesn't ask again until the power comes back
 and goes off once more). A Mac started on battery on purpose is left alone. Together with **Starts up
 when the charger is plugged in**, one switched socket or smart plug turns the whole booth on and off.
@@ -534,7 +534,7 @@ in This Mac. Both keep every step in the Log.
 | `person` | someone acted, or had to | `action`, `during` (startup, service, shutdown), and for a row `check`, `title`, `row_status`. Actions: `fix` (a row's button, `button`), `run` / `cancel` (the change sheet, `key`: e.g. `dmxReconnect` is Reconnect the lights…, `dmxRestart` Restart Lightkey…), `check_again`, `start_show`, `mute`, `unmute`, `not_yet` (`trigger`, `left_s`), `update`, `replug` (the replug card: `result` found or skipped, `wait_s`, `alert_shown` 1 = it reached the red stage at 90 s), `authenticate` (Lightkey asked for the password: `wait_s`, `result`) |
 | `settings_changed` | This Mac settings changed | `keys`, `this_mac_open` (0 = Booth Check changed it itself) |
 | `setting` | a logged setting (mute, show, profile…) | `key`, `value` |
-| `self_repair`, `dmx_recovery`, `dmx_snapshot`, `deck_profile`, `power_change` | Booth Check fixing or recording something | `what`/`rung`, `result` (`what` `deck_helper_update`: a login start-up updated an out-of-date deck lights helper, `result` ok or failed; `deck_profile_restore`: `broke_again`, `no_copy`, `asks_restore` = Stream Deck's own restore question is up) |
+| `self_repair`, `dmx_recovery`, `dmx_snapshot`, `deck_profile`, `power_change` | Booth Check fixing or recording something | `what`/`rung`, `result` (`what` `lightkey_front`, `why` `streamdeck_open`: Stream Deck took the front as Booth Check opened it, and Lightkey was put back; `deck_helper_update`: a login start-up updated an out-of-date deck lights helper, `result` ok or failed; `deck_profile_restore`: `broke_again`, `no_copy`, `asks_restore` = Stream Deck's own restore question is up) |
 | `deck_keys_cleared` | the saved key lights reset, Stream Deck closed | `why`, `keys`, `pages`, `profiles`, `skipped`, `result` |
 | `deck_profile_copy` | a new last-good copy of a profile | `why`, `pages`, `keys`, `kb`, `first` |
 | `deck_profile_restored` | a broken or missing profile put back from the copy | `why` (what was wrong), `during`, `how` (automatic, button), `result`, `identical`, `pages`, `keys`, `copy_age_h` |

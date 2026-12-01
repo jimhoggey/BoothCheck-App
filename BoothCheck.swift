@@ -814,6 +814,17 @@ func shouldFrontLightkey(frontmost: String?, me: String?, attempts: Int, sinceLa
     return attempts == 0 || (attempts < 3 && sinceLast >= 10)
 }
 
+/// 1.37: whether to put Lightkey back in front after Booth Check opened Stream Deck. Stream Deck takes
+/// the front as it starts, even when opened in the background, and macOS then leaves full-screen Lightkey's
+/// Space for the desktop (church Mac, 1 Dec 2026). Only when Lightkey was in front before the open, and
+/// only away from Stream Deck itself, the Finder (the desktop) or nothing: never over an app a person
+/// went to, macOS's password box or a permission prompt, or Booth Check's own window.
+func shouldRefrontLightkeyAfterDeck(wasFront: String?, nowFront: String?) -> Bool {
+    guard wasFront == IDs.lightkey else { return false }
+    guard let now = nowFront else { return true }
+    return now == IDs.streamDeck || now == "com.apple.finder"
+}
+
 /// Whether Lightkey has the chosen show open. Lightkey is a document app, so Accessibility gives each
 /// window's file, and then the path decides: a same-named copy from another folder doesn't count.
 /// Window titles are only the fallback, and must name the show on its own ("Show", "Show — Edited"),
@@ -2983,7 +2994,7 @@ func shutdownWarning(_ reason: ShutdownReason) -> Int {
     switch reason {
     case .button: return 10
     case .timed: return 5 * 60
-    case .powerOff: return 60
+    case .powerOff: return 30   // 1.37: was 60; the owner wants it shorter (1 Dec 2026)
     }
 }
 
@@ -3748,7 +3759,7 @@ final class Booth: ObservableObject {
         diagEvent("self_repair", ["what": .string("lightkey_no_password"), "why": .string("setting missing at login"), "result": .string(on ? "ok" : "failed")])
     }
 
-    /// Shut the booth down when the charger's power goes off, after a 1-minute warning (see
+    /// Shut the booth down when the charger's power goes off, after a 30-second warning (see
     /// `powerNext`). Off unless switched on in This Mac.
     @Published var shutdownOnPowerOff: Bool = UserDefaults.standard.bool(forKey: IDs.powerOffKey) {
         didSet {
@@ -5650,8 +5661,13 @@ extension Booth {
         }
         let config = NSWorkspace.OpenConfiguration()
         config.activates = false                    // Lightkey stays in front, full screen undisturbed
+        let wasFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         NSWorkspace.shared.openApplication(at: url, configuration: config)
         lastDeckOpen = Date()
+        // Stream Deck brings itself forward as it starts anyway: put Lightkey back (`shouldRefrontLightkeyAfterDeck`).
+        for delay in [2.0, 5.0, 9.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self.refrontLightkeyAfterDeck(wasFront: wasFront, during: what) }
+        }
         changes.insert(LogEntry(title: "\(what): opened Stream Deck in the background", language: "macOS API",
                                 code: "NSWorkspace.openApplication (Stream Deck, activates = false)",
                                 output: napSwitched ? "App Nap was switched off first." : "App Nap is off.", status: 0), at: 0)
@@ -6166,6 +6182,20 @@ extension Booth {
                 done(r?.code == 0)
             }
         }
+    }
+
+    /// Puts Lightkey back in front after Stream Deck opened over it (see `shouldRefrontLightkeyAfterDeck`). Logged.
+    func refrontLightkeyAfterDeck(wasFront: String?, during what: String) {
+        guard let lightkey = runningApp(IDs.lightkey) else { return }
+        let now = NSWorkspace.shared.frontmostApplication
+        guard shouldRefrontLightkeyAfterDeck(wasFront: wasFront, nowFront: now?.bundleIdentifier) else { return }
+        let ok = lightkey.activate(options: [])
+        changes.insert(LogEntry(title: "\(what): put Lightkey back in front", language: "macOS API",
+                                code: "NSRunningApplication.activate (Lightkey)",
+                                output: "Stream Deck opened in front of Lightkey (\(now?.localizedName ?? "nothing") was in front). "
+                                    + (ok ? "Done." : "macOS didn\u{2019}t allow it."),
+                                status: ok ? 0 : 1), at: 0)
+        if ok { diagEvent("self_repair", ["what": .string("lightkey_front"), "why": .string("streamdeck_open"), "result": .string("ok")]) }
     }
 
     /// Brings Lightkey to the front if it opened behind something, so its Authenticate alert shows on
@@ -7296,7 +7326,7 @@ extension Booth {
     }
 
     /// Shuts the booth down (the user asked for it, 6 Oct 2026): first a warning with Not yet (10
-    /// seconds from the menu, 5 minutes at the set time, 1 minute when the power goes off), then every
+    /// seconds from the menu, 5 minutes at the set time, 30 seconds when the power goes off), then every
     /// other app is asked to quit (`quitOtherApps`), then Stream Deck closes, then Lightkey (its quit question answered, made to quit if it hangs on, see
     /// `close`), then macOS shuts down. Closing
     /// the apps first also keeps macOS from reopening them at the next login, where they'd race the
@@ -9453,7 +9483,7 @@ struct SetupSheet: View {
                             Divider().padding(.leading, indent)
                             SettingRow(symbol: "bolt.slash.fill", tint: .orange, title: "Shut down when the power goes off",
                                        detail: booth.shutdownOnPowerOff
-                                        ? "When the charger loses power, say switched off at the wall: a 1-minute warning with Not yet, then Stream Deck and Lightkey close and the Mac shuts down. Power back during the warning stops it."
+                                        ? "When the charger loses power, say switched off at the wall: a 30-second warning with Not yet, then Stream Deck and Lightkey close and the Mac shuts down. Power back during the warning stops it."
                                         : "Off: on battery, the Mac keeps running.",
                                        isOn: $booth.shutdownOnPowerOff)
                         }
