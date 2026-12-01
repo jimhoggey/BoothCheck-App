@@ -2912,6 +2912,59 @@ func screenCheck(held: Bool, onAC: Bool) -> Check {
                  fix: "Ask a tech: quit Booth Check (hold Option, click its menu bar icon, then Quit) and open it again.")
 }
 
+/// 1.36: whether macOS sleep is switched off (`pmset -a disablesleep 1`), from `pmset -g` output.
+/// macOS lists "SleepDisabled\t\t1" under "System-wide power settings" only while it's set; absent = 0.
+func sleepDisabledFrom(pmsetOutput: String) -> Bool {
+    pmsetOutput.split(separator: "\n").contains { line in
+        let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+        return parts.count >= 2 && parts[0] == "SleepDisabled" && parts[1] == "1"
+    }
+}
+
+let lidSleepArgs = ["-a", "disablesleep", "1"]
+let lidSleepUndoArgs = ["-a", "disablesleep", "0"]
+
+let lidSleepInfo = """
+The booth MacBook runs with its lid closed. With the lid closed, macOS puts it to sleep the moment \
+the charger comes out (clamshell sleep), so the external screen goes dark, \u{201C}Shut down when the \
+power goes off\u{201D} never gets to show its countdown, and the Mac sits asleep on its battery until \
+the charger comes back.
+
+Turned on, this switches macOS sleep off altogether (pmset disablesleep), so the Mac stays awake on \
+battery with the lid closed and Booth Check can count down and shut it down. The screen can still \
+turn off by its own setting. Intel and Apple silicon MacBooks both have this setting.
+
+The Mac then never sleeps, not even with the lid closed: never put it in a bag while it\u{2019}s running. \
+Shut it down instead.
+
+Reading it needs no password; changing it needs an administrator password. \
+To undo: sudo pmset -a disablesleep 0
+"""
+
+/// 1.36: "Keeps running with the lid closed". nil (no row) on a Mac without a battery, or when the
+/// power-off shutdown isn't ticked and sleep isn't switched off. `sleepDisabled` nil = couldn't read.
+func lidSleepCheck(hasBattery: Bool, powerOffTicked: Bool, sleepDisabled: Bool?) -> Check? {
+    guard hasBattery else { return nil }
+    let title = "Keeps running with the lid closed"
+    if sleepDisabled == true {
+        return Check(id: "lidsleep", group: "Power & sleep", title: title, status: .ok,
+                     detail: "macOS sleep is off, so the Mac stays awake even with the lid closed"
+                        + (powerOffTicked ? " and the power-off countdown shows on the screen." : ".")
+                        + " Never put it in a bag while it\u{2019}s running: shut it down first.",
+                     info: lidSleepInfo)
+    }
+    guard powerOffTicked else { return nil }
+    if sleepDisabled == nil {
+        return Check(id: "lidsleep", group: "Power & sleep", title: title, status: .warn,
+                     detail: "Couldn\u{2019}t read whether this Mac sleeps with the lid closed, so the power-off countdown may never show.",
+                     fix: "Ask a tech to look at the Log (\u{2318}L).", info: lidSleepInfo)
+    }
+    return Check(id: "lidsleep", group: "Power & sleep", title: title, status: .warn,
+                 detail: "With the lid closed, this Mac goes to sleep the moment the charger comes out, so the power-off countdown never shows and it doesn\u{2019}t shut down.",
+                 fix: "Needs an administrator password once.",
+                 action: .disableLidSleep, info: lidSleepInfo)
+}
+
 /// The shutdown warning's countdown: "4:59".
 func countdownText(_ seconds: Int) -> String {
     "\(seconds / 60):" + String(format: "%02d", seconds % 60)
@@ -3245,6 +3298,7 @@ enum Action {
     case removeLoginItem(LoginItem)
     case removeShowLoginItems
     case enableAutoBoot(String?)
+    case disableLidSleep
     case noStreamDeck
     case switchDeckProfile(device: String, to: String, from: String, name: String)
     case acceptDeckProfile
@@ -3271,6 +3325,7 @@ enum Action {
         case .addStreamDeckToLogin, .addSelfToLogin: return "Add to login\u{2026}"
         case .removeLoginItem, .removeShowLoginItems: return "Remove\u{2026}"
         case .enableAutoBoot: return "Turn on\u{2026}"
+        case .disableLidSleep: return "Turn on\u{2026}"
         case .noStreamDeck: return "No Stream Deck on this Mac"
         case .switchDeckProfile: return "Switch Stream Deck to it\u{2026}"
         case .acceptDeckProfile: return "Use it as it is now"
@@ -3363,6 +3418,7 @@ struct Snapshot {
     var deckAsksToRestore = false           // Stream Deck's "restore the backup from today?" is up (its log)
     var bootValue: String?                // the firmware setting; nil = not set = factory setting
     var bootReadFailed = false
+    var sleepDisabled: Bool?              // pmset's SleepDisabled (laptops); nil = couldn't read
 }
 
 // MARK: - Starting up from the charger (laptops)
@@ -3819,6 +3875,8 @@ final class Booth: ObservableObject {
                 } else if !boot.out.contains("not found") {
                     s.bootReadFailed = true
                 }
+                let all = pass.sh("Sleep with the lid closed", "/usr/bin/pmset", ["-g"])
+                s.sleepDisabled = all.code == 0 ? sleepDisabledFrom(pmsetOutput: all.out) : nil
             }
             s.ac = pmsetSection(pass.sh("Sleep settings", "/usr/bin/pmset", ["-g", "custom"]).out, "AC Power")
             s.screenKeptOn = holdsScreenAssertion(pass.sh("What keeps the screen on", "/usr/bin/pmset", ["-g", "assertions"]).out)
@@ -4082,6 +4140,9 @@ final class Booth: ObservableObject {
                                  fix: "Optional, but it means the Mac can be started without opening it.",
                                  action: .enableAutoBoot(s.bootValue), info: autoBootInfo))
             }
+        }
+        if let lid = lidSleepCheck(hasBattery: s.hasBattery, powerOffTicked: shutdownOnPowerOff, sleepDisabled: s.sleepDisabled) {
+            out.append(lid)
         }
 
         // Changing sleep needs the admin password, so these send you to System Settings instead.
@@ -4489,6 +4550,21 @@ final class Booth: ObservableObject {
                                           : (r.code == 0 ? "Done. The Mac now starts when the charger is plugged in." : r.out, r.code)
                 })
             return
+        case .disableLidSleep:
+            // 1.36, owner-approved (1 Dec 2026): the second admin change. With the lid closed, macOS
+            // sleeps the moment the charger comes out, so the power-off countdown never shows.
+            let script = "do shell script \(appleScriptQuote(commandLine("/usr/bin/pmset", lidSleepArgs))) with administrator privileges"
+            pending = PendingChange(
+                key: "lidsleep", title: "Keep running with the lid closed",
+                explanation: "Switches macOS sleep off, so this MacBook stays awake on battery with the lid closed and Booth Check can show the power-off countdown and shut it down. The Mac then never sleeps: never put it in a bag while it\u{2019}s running, shut it down first. It has no page in System Settings, so macOS asks for an administrator password for this one command. Booth Check never sees the password. You can also copy the command and run it in Terminal yourself.",
+                language: "Terminal command (as administrator)", code: "sudo " + commandLine("/usr/bin/pmset", lidSleepArgs),
+                undo: "sudo " + commandLine("/usr/bin/pmset", lidSleepUndoArgs),
+                run: {
+                    let r = runAppleScript(script)
+                    return r.code == -128 ? ("Cancelled at the password prompt. Nothing changed.", 1)
+                                          : (r.code == 0 ? "Done. The Mac now stays awake with the lid closed, even on battery." : r.out, r.code)
+                })
+            return
         case .chooseShow:
             chooseShow()
         case .openShow:
@@ -4828,6 +4904,8 @@ extension Booth {
         case "deckLights": return s.lightkey && s.streamDeck && s.deckLights != false && showUsesHelper
         case "deckProfile": return s.streamDeck && s.deckProfile != nil
         case "ac", "sleep", "screen", "lpm", "autoboot", "upd", "lock", "reopen": return s.alwaysOn
+        // Goes with "Shut down when the power goes off", which has its own switch (lidSleepCheck).
+        case "lidsleep": return true
         case "selfLogin": return s.alwaysOn || (autoStart && canStartShow)
         case "autoShow": return autoStart && canStartShow
         case "loginShows", "loginShow": return s.alwaysOn && s.lightkey
@@ -8231,6 +8309,7 @@ func passTitlesForCheck(_ id: String) -> [String] {
     case "screen": return ["What keeps the screen on"]
     case "nap": return ["App Nap setting"]
     case "autoboot": return ["Starts from the charger"]
+    case "lidsleep": return ["Sleep with the lid closed", "Power source"]
     case "upd": return ["Automatic macOS updates"]
     case "reopen": return ["Old apps reopen at start-up"]
     default: return ["Running apps"]

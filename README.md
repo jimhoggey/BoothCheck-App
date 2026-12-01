@@ -181,7 +181,7 @@ runs, each with a switch. Switching an app on switches on every check that belon
 | **Stays on for services** | checks the charger, sleep, Low Power Mode, starting from the charger, macOS updates, and what opens at login |
 | **Start the show when the Mac starts** | opens the apps above at login, in order, instead of macOS login items doing it all at once; the switch's description says exactly what it will open |
 | **Shut down by itself** | at the days and time set under it (Sundays at 1 pm to start with), shuts the booth down if nobody has: see [Shut down the booth](#shut-down-the-booth). Off until switched on |
-| **Shut down when the power goes off** | MacBooks only: when the charger loses power, shuts the booth down after a 1-minute warning (see [Shut down the booth](#shut-down-the-booth)). Off until switched on |
+| **Shut down when the power goes off** | MacBooks only: when the charger loses power, shuts the booth down after a 1-minute warning (see [Shut down the booth](#shut-down-the-booth)). Off until switched on. With the lid closed it also needs **Keeps running with the lid closed** (Power & sleep) |
 | **Black out the stage first** | with Lightkey on: every shutdown sends the show's Blackout to Lightkey before it closes, so the stage lights don't flicker as it stops (see [Shut down the booth](#shut-down-the-booth)). The description says which note it will send and where that came from, or why it can't. Off until switched on |
 
 So a ProPresenter Mac is: ProPresenter on, Lightkey and Stream Deck off, stays on, start at login.
@@ -206,7 +206,7 @@ the sheet.
 |---|---|
 | Lighting | DMX interface plugged in · Lightkey running · the right show open · Lightkey sending DMX *(experimental)* · Lightkey connects without the password · Lightkey's MIDI input ready for the Stream Deck |
 | Stream Deck | Stream Deck plugged in · Stream Deck app running · deck lights helper running *(where it's ticked in This Mac)* · Stream Deck is on the right profile *(where a profile is chosen in This Mac)* |
-| Power & sleep | on the charger · starts up when the charger is plugged in *(laptops, optional)* · never sleeps on the charger · the screen stays on · Low Power Mode off · App Nap off |
+| Power & sleep | on the charger · starts up when the charger is plugged in *(laptops, optional)* · keeps running with the lid closed *(laptops, with Shut down when the power goes off ticked, or sleep already off)* · never sleeps on the charger · the screen stays on · Low Power Mode off · App Nap off |
 | Start at login | Booth Check opens at login · Booth Check starts the show · no show opens on its own · Stream Deck waits for Lightkey (each offers Remove when something else would race it; This Mac also lists anything else macOS opens at login) · old apps don't reopen at start-up (macOS's "Reopen windows when logging back in"; **Switch it off…** runs `defaults write com.apple.loginwindow TALLogoutSavesState -bool false` and the same for `LoginwindowLaunchesRelaunchApps`, undo `-bool true`) |
 | Updates | macOS won't install updates by itself |
 | Check these yourself | USB accessories allowed without asking *(Apple silicon only; Intel Macs don't ask)* · no password after idle (macOS doesn't let apps read these two) |
@@ -255,8 +255,8 @@ stays closed under a monitor. With it on, a shut-down MacBook starts when you un
 charger, so nobody has to open the lid to press the power button. It only acts on a Mac that's shut
 down; it doesn't wake a sleeping one or stop you shutting down. It's a firmware setting in NVRAM:
 `AutoBoot` on Intel MacBooks from 2016 on (on from the factory), `BootPreference` on Apple silicon.
-Booth Check reads it without a password. Turning it on is the one change that asks for the admin
-password, because it has no System Settings page; the approval sheet shows the exact `sudo nvram`
+Booth Check reads it without a password. Turning it on is one of the two changes that ask for the
+admin password (the other is **Keeps running with the lid closed**), because it has no System Settings page; the approval sheet shows the exact `sudo nvram`
 command and its undo first, and you can copy it into Terminal instead. The ⓘ next to the check
 explains it in the app.
 
@@ -464,6 +464,17 @@ and goes off once more). A Mac started on battery on purpose is left alone. Toge
 when the charger is plugged in**, one switched socket or smart plug turns the whole booth on and off.
 macOS has no setting for this on a MacBook's own battery; its power-cut shutdown is only for a UPS.
 
+**Keeps running with the lid closed** (Power & sleep, MacBooks, since 1.36). In clamshell mode (lid
+closed, external screen) macOS puts the Mac to sleep the instant the charger comes out ("Clamshell
+Sleep", on Intel and Apple silicon alike), so the external screen goes dark, the countdown above never
+shows and the Mac sits asleep on battery. The row reads `pmset -g` (a `SleepDisabled 1` line means
+sleep is off) and shows when **Shut down when the power goes off** is ticked, or when sleep is already
+off (then green, so a tech knows the Mac never sleeps). **Turn on…** shows `sudo pmset -a disablesleep 1`
+and its undo, `sudo pmset -a disablesleep 0`, and asks for the admin password for that one command (no
+System Settings page has it); you can copy it into Terminal instead. With sleep off the Mac never
+sleeps, lid closed or not: never put it in a bag running, shut it down. The screen still turns off by
+its own setting.
+
 ## Nothing runs behind your back
 
 - **Checks only read.** Every command a check runs is listed in the **Log** (⌘L) with its output.
@@ -473,8 +484,11 @@ macOS has no setting for this on a MacBook's own battery; its power-cut shutdown
   login, remove something from login) first shows the exact Terminal command or AppleScript, and runs
   it only when you press **Run**. The output appears straight away, and the change is kept in the
   Log. App Nap also shows the command that undoes it.
-- **No admin password.** Anything that would need it, such as switching sleep off, opens the right
-  page of System Settings instead and says which setting to change.
+- **Almost no admin password.** Anything that would need it opens the right page of System Settings
+  instead and says which setting to change. The two exceptions have no System Settings page:
+  **Starts up when the charger is plugged in** (`nvram`) and **Keeps running with the lid closed**
+  (`pmset -a disablesleep 1`, since 1.36). Each shows the exact `sudo` command and its undo, and macOS
+  asks for the password for that one command; Booth Check never sees it.
 
 Other buttons only open things: the show, the Stream Deck app, or a page of System Settings. The one
 exception is **Shut down the booth**, which closes the open apps and shuts the Mac down
