@@ -64,7 +64,7 @@
 
   .block.trouble { background: #fff8ea; border: 0.5mm solid var(--amber-rule); }
   .trouble h2 { color: var(--amber); }
-  .row { padding: 1.5mm 0; border-top: 0.3mm solid var(--amber-rule); font-size: 9.6pt; }
+  .row { padding: 1.3mm 0; border-top: 0.3mm solid var(--amber-rule); font-size: 9.6pt; }
   .row .sym { font-weight: 600; font-size: 10pt; }
 
   .block.stop { background: var(--red-soft); border: 0.5mm solid var(--red); }
@@ -79,14 +79,14 @@
 <h1>Church lighting</h1>
 <p class="sub">Lightkey and Booth Check on the MacBook: how to start, how to finish, and what to do if something’s wrong.</p>
 
-<p class="plugged"><b>Leave everything plugged in:</b> the charger, and the USB cable from the MacBook to the blue ENTTEC Open DMX box.</p>
+<p class="plugged"><b>Leave everything plugged in:</b> the charger, the screen, keyboard and mouse, and the USB cable from the MacBook to the blue ENTTEC Open DMX box. The MacBook’s lid stays closed.</p>
 
 <div class="cols">
   <div class="col">
     <div class="block start">
       <h2>Start</h2>
       <ol>
-        <li><p><b>Open the MacBook and press the power button.</b></p></li>
+        <li><p><b>On the iPad, touch “Touch to start”.</b> <span class="hint">The MacBook starts by itself. Still dark after a minute? Open the lid, press the power button, close it.</span></p></li>
         <li><p><b>Type the password.</b> <span class="hint">It’s on the MacBook.</span></p></li>
         <li><p><b>Wait, and don’t touch anything.</b> <span class="hint">A big sign says so. If it asks you to replug, pull the USB cable out of the blue box and plug it back in.</span></p></li>
         <li><p><b>Test the Stream Deck: press Default, then press it again.</b> <span class="hint">Default comes on with Lightkey. Off, then on again: the deck is connected.</span></p></li>
@@ -98,7 +98,6 @@
       <h2>Finish</h2>
       <ol>
         <li><p><b>Click the Booth Check icon (top right), then Shut down the booth.</b> <span class="hint">Can’t see it? Move the pointer to the top of the screen. It closes Lightkey and the Mac by itself; don’t click anything.</span></p></li>
-        <li><p><b>Close the lid.</b></p></li>
       </ol>
     </div>
 
@@ -112,7 +111,7 @@
   <div class="col">
     <div class="block trouble">
       <h2>Something not working?</h2>
-      <div class="row"><p class="sym">Lightkey asks to Authenticate</p><p>Tap Authenticate on the Touch Bar (or click it), and type the password again.</p></div>
+      <div class="row"><p class="sym">Lightkey asks to Authenticate</p><p>Click Authenticate and type the password again.</p></div>
       <div class="row"><p class="sym">Lightkey shows its list of projects, or nothing</p><p>Click the newest <span class="file">BackupChurch_modular</span>. Can’t see Lightkey? Click its icon in the Dock.</p></div>
       <div class="row"><p class="sym">The Booth Check icon (top right) shows a triangle or a cross</p><p>Click it. Each item says what to do.</p></div>
       <div class="row"><p class="sym">Stream Deck keys do nothing, then all fire at once</p><p>Stop pressing. Click the Stream Deck app once.</p></div>
@@ -121,12 +120,14 @@
       <div class="row"><p class="sym">Cues change in Lightkey, but no lights come on</p><p>Reseat the DMX USB cable at both ends, then quit and reopen Lightkey.</p></div>
       <div class="row"><p class="sym">Old cues, wrong looks or missing buttons</p><p>File → Open Recent → the newest <span class="file">BackupChurch_modular</span>.</p></div>
       <div class="row"><p class="sym">The screen is black or only shows a picture</p><p>Plug the charger in, then move the mouse.</p></div>
+      <div class="row"><p class="sym">A “shutting down” countdown appears</p><p>The power went off. Plug the charger back in within 30 seconds to stop it.</p></div>
+      <div class="row"><p class="sym">“remoted experienced a problem”</p><p>Click Don’t Send. It doesn’t affect the lights.</p></div>
       <div class="row"><p class="sym">Anything else</p><p><b>Restart the MacBook</b> (Apple menu → Restart), then Start from step 2. Still stuck? Send Fynn a photo of the screen and what you tried.</p></div>
     </div>
   </div>
 </div>
 
-<footer>Sorry for the inconvenience, and thank you. Updated 17 October 2026. If these steps stop matching the screen, tell Fynn.</footer>
+<footer>Sorry for the inconvenience, and thank you. Updated 1 December 2026. If these steps stop matching the screen, tell Fynn.</footer>
 
 </body>
 </html>
