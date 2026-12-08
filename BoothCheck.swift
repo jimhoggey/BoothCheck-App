@@ -10385,42 +10385,72 @@ final class ReplugModel: ObservableObject {
 struct ReplugCard: View {
     @ObservedObject var model: ReplugModel
 
+    // 1.38: the card fills most of the screen and the words are sized from it (the owner, 9 Dec 2026:
+    // "massive on the screen"), so it reads from across the booth.
     var body: some View {
-        VStack(spacing: 22) {
-            if model.found {
-                Spacer(minLength: 0)
-                Image(systemName: "checkmark.circle.fill").font(.system(size: 110)).foregroundStyle(.green)
-                Text("Found it").font(.system(size: 40, weight: .bold))
-                Text("Carrying on with the start-up.").font(.system(size: 20)).foregroundStyle(.secondary)
-                Spacer(minLength: 0)
-            } else {
-                let urgent = model.stage >= .attention
-                Text(urgent ? "Booth Check needs you: the lights can\u{2019}t work until the DMX box is back"
-                            : "Unplug the USB cable from the DMX box, then plug it back in")
-                    .font(.system(size: 34, weight: .bold))
-                    .foregroundStyle(urgent ? Color.red : Color.primary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                TimelineView(.animation(minimumInterval: nil, paused: !model.animating)) { context in
-                    ReplugAnimation(phase: context.date.timeIntervalSinceReferenceDate / 3.2)
-                }
-                .frame(height: 190)
-                Text(replugCardDetail(model.stage))
-                    .font(.system(size: 18))
-                    .foregroundStyle(urgent ? Color.primary : Color.secondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button("Carry on without it") { model.skip?() }
+        GeometryReader { geo in
+            let w = geo.size.width, h = geo.size.height
+            let huge = min(w * 0.11, h * 0.16)          // "UNPLUG & REPLUG"
+            VStack(spacing: h * 0.025) {
+                if model.found {
+                    Spacer(minLength: 0)
+                    Image(systemName: "checkmark.circle.fill").font(.system(size: huge * 1.6)).foregroundStyle(.green)
+                    Text("Found it").font(.system(size: huge, weight: .heavy))
+                    Text("Carrying on with the start-up.").font(.system(size: huge * 0.3)).foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                } else {
+                    let urgent = model.stage >= .attention
+                    Text(replugCardHeadline(model.stage))
+                        .font(.system(size: huge, weight: .heavy))
+                        .foregroundStyle(urgent ? Color.red : Color.primary)
+                        .lineLimit(1).minimumScaleFactor(0.4)
+                    Text(replugCardSubhead(model.stage))
+                        .font(.system(size: huge * 0.38, weight: .bold))
+                        .foregroundStyle(urgent ? Color.red : Color.primary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2).minimumScaleFactor(0.5)
+                    TimelineView(.animation(minimumInterval: nil, paused: !model.animating)) { context in
+                        ReplugAnimation(phase: context.date.timeIntervalSinceReferenceDate / 3.2)
+                    }
+                    .frame(width: 490, height: 190)                     // its drawn size
+                    .scaleEffect(max(1, min(w * 0.7 / 490, h * 0.36 / 190)))
+                    .frame(height: max(190, h * 0.36))
+                    Text(replugCardDetail(model.stage))
+                        .font(.system(size: max(18, huge * 0.24)))
+                        .foregroundStyle(urgent ? Color.primary : Color.secondary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(3).minimumScaleFactor(0.6)
+                    Spacer(minLength: 0)
+                    Button { model.skip?() } label: {
+                        Text("Carry on without it").font(.system(size: max(15, huge * 0.13))).padding(.horizontal, 8)
+                    }
                     .controlSize(.large)
+                }
             }
+            .frame(width: w, height: h)
         }
         .padding(44)
-        .frame(width: 700, height: 600)
         .background(RoundedRectangle(cornerRadius: 28).fill(Color(nsColor: .windowBackgroundColor)))
         .overlay(RoundedRectangle(cornerRadius: 28)
             .strokeBorder(model.stage >= .attention && !model.found ? Color.red : Color.primary.opacity(0.12),
                           lineWidth: model.stage >= .attention && !model.found ? 4 : 1))
     }
+}
+
+/// The replug card's huge first line, by stage.
+func replugCardHeadline(_ stage: ReplugStage) -> String {
+    stage >= .attention ? "Booth Check needs you" : "Unplug & replug"
+}
+
+/// The replug card's second line, by stage: what to unplug.
+func replugCardSubhead(_ stage: ReplugStage) -> String {
+    stage >= .attention ? "Unplug & replug the USB cable on the blue DMX box. The lights can\u{2019}t work without it."
+                        : "the USB cable on the blue DMX box"
+}
+
+/// The replug card's size: most of the screen, so it can't be missed.
+func replugCardSize(screen: CGSize) -> CGSize {
+    CGSize(width: (screen.width * 0.86).rounded(), height: (screen.height * 0.84).rounded())
 }
 
 /// The words under the replug card's picture, by stage.
@@ -10429,7 +10459,7 @@ func replugCardDetail(_ stage: ReplugStage) -> String {
     case .notYet, .replug:
         return "The blue ENTTEC box that runs the lights. Booth Check carries on by itself as soon as it sees it again."
     case .attention:
-        return "Unplug the USB cable from the blue DMX box, then plug it back in. Lightkey opens as soon as Booth Check sees the box."
+        return "Lightkey opens as soon as Booth Check sees the box."
     case .advice:
         return "Still not found? Plug the cable into the Mac\u{2019}s other USB port, or try another USB cable, pushed in firmly at both ends. Booth Check keeps waiting."
     }
@@ -10580,8 +10610,9 @@ final class ReplugOverlay {
         }
         backdrop?.setFrame(screen.frame, display: true)
         backdrop?.orderFrontRegardless()
-        card?.setContentSize(NSSize(width: 700, height: 600))
-        card?.setFrameOrigin(NSPoint(x: screen.frame.midX - 350, y: screen.frame.midY - 300))
+        let size = replugCardSize(screen: screen.frame.size)
+        card?.setContentSize(size)
+        card?.setFrameOrigin(NSPoint(x: screen.frame.midX - size.width / 2, y: screen.frame.midY - size.height / 2))
         card?.orderFrontRegardless()
     }
 
