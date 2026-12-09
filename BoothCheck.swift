@@ -2925,6 +2925,48 @@ func screenCheck(held: Bool, onAC: Bool) -> Check {
 
 /// 1.36: whether macOS sleep is switched off (`pmset -a disablesleep 1`), from `pmset -g` output.
 /// macOS lists "SleepDisabled\t\t1" under "System-wide power settings" only while it's set; absent = 0.
+/// Stream Deck 7's own "Start Stream Deck at login" registers this background agent (SMAppService);
+/// it isn't a login item, so System Events doesn't list it. `launchctl print` reads it without admin.
+let deckLoginAgentLabel = "com.elgato.StreamDeck.trampoline"
+func deckLoginAgentArgs(uid: uid_t) -> [String] { ["print", "gui/\(uid)/\(deckLoginAgentLabel)"] }
+
+/// true = registered (Stream Deck opens itself at login), false = not registered, nil = couldn't tell.
+func deckOpensItselfFrom(launchctlOutput out: String, code: Int32) -> Bool? {
+    if code == 0 && out.contains(deckLoginAgentLabel) { return true }
+    if code == 113 || out.contains("Could not find service") { return false }
+    return nil
+}
+
+/// The "Stream Deck … at login" row. With the start-up on, Stream Deck must not open itself (a login
+/// item or its own setting); without it, either way of opening at login is fine.
+func deckLoginCheck(autoStart: Bool, loginItem: LoginItem?, opensItself: Bool?) -> Check {
+    if autoStart {
+        let title = "Stream Deck waits for Lightkey"
+        if let loginItem {
+            return Check(id: "deckLogin", group: "Start at login", title: title, status: .warn,
+                         detail: "The Stream Deck app also opens at login on its own, so it can start before Lightkey\u{2019}s MIDI input exists and the keys stay dead.",
+                         fix: "Booth Check opens it after Lightkey, so take it off the login items.",
+                         action: .removeLoginItem(loginItem))
+        }
+        if opensItself == true {
+            return Check(id: "deckLogin", group: "Start at login", title: title, status: .warn,
+                         detail: "Stream Deck\u{2019}s own \u{201C}Start Stream Deck at login\u{201D} is on, so it opens before Lightkey\u{2019}s MIDI input exists. Booth Check restarts it at its step, but it\u{2019}s cleaner off.",
+                         fix: "In Stream Deck, click its menu bar icon, then Preferences \u{2192} General, and untick Start Stream Deck at login.",
+                         action: .openApp(IDs.streamDeck, "Stream Deck"))
+        }
+        return Check(id: "deckLogin", group: "Start at login", title: title, status: .ok,
+                     detail: opensItself == nil ? "Booth Check opens the Stream Deck app once Lightkey is ready. (Couldn\u{2019}t read Stream Deck\u{2019}s own login setting.)"
+                                                : "Booth Check opens the Stream Deck app once Lightkey is ready.")
+    }
+    if loginItem != nil || opensItself == true {
+        return Check(id: "deckLogin", group: "Start at login", title: "Stream Deck opens at login", status: .ok,
+                     detail: "The Stream Deck app starts by itself.")
+    }
+    return Check(id: "deckLogin", group: "Start at login", title: "Stream Deck opens at login", status: .warn,
+                 detail: "After a restart someone has to open the Stream Deck app by hand.",
+                 action: .addStreamDeckToLogin)
+}
+
 func sleepDisabledFrom(pmsetOutput: String) -> Bool {
     pmsetOutput.split(separator: "\n").contains { line in
         let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
@@ -3430,6 +3472,7 @@ struct Snapshot {
     var bootValue: String?                // the firmware setting; nil = not set = factory setting
     var bootReadFailed = false
     var sleepDisabled: Bool?              // pmset's SleepDisabled (laptops); nil = couldn't read
+    var deckOpensItself: Bool?            // Stream Deck's own Start at login agent; nil = couldn't read
 }
 
 // MARK: - Starting up from the charger (laptops)
@@ -3879,6 +3922,8 @@ final class Booth: ObservableObject {
             let reopen = pass.sh("Old apps reopen at start-up", "/usr/bin/defaults",
                                  ["read", "com.apple.loginwindow", "TALLogoutSavesState"])
             s.reopensApps = reopensAppsAtLogin(reopen.out, code: reopen.code)
+            let deckAgent = pass.sh("Stream Deck's own Start at login", "/bin/launchctl", deckLoginAgentArgs(uid: getuid()))
+            s.deckOpensItself = deckOpensItselfFrom(launchctlOutput: deckAgent.out, code: deckAgent.code)
             if s.hasBattery {
                 let boot = pass.sh("Starts from the charger", "/usr/sbin/nvram", [bootVariable])
                 if boot.code == 0 {
@@ -4234,23 +4279,10 @@ final class Booth: ObservableObject {
                             detail: "\(shows.map(\.name).joined(separator: ", ")) also open\(shows.count == 1 ? "s" : "") at login, which can race Booth Check or open an older version.",
                             fix: "Booth Check opens the show itself, so take it off the login items.",
                             action: .removeShowLoginItems))
-                if let deckItem {
-                    out.append(Check(id: "deckLogin", group: "Start at login", title: "Stream Deck waits for Lightkey", status: .warn,
-                                     detail: "The Stream Deck app also opens at login on its own, so it can start before Lightkey\u{2019}s MIDI input exists and the keys stay dead.",
-                                     fix: "Booth Check opens it after Lightkey, so take it off the login items.",
-                                     action: .removeLoginItem(deckItem)))
-                } else {
-                    out.append(Check(id: "deckLogin", group: "Start at login", title: "Stream Deck waits for Lightkey", status: .ok,
-                                     detail: "Booth Check opens the Stream Deck app once Lightkey is ready."))
-                }
+                out.append(deckLoginCheck(autoStart: true, loginItem: deckItem, opensItself: s.deckOpensItself))
             } else {
                 out.append(loginShowCheck(items))
-                out.append(deckItem != nil
-                    ? Check(id: "deckLogin", group: "Start at login", title: "Stream Deck opens at login", status: .ok,
-                            detail: "The Stream Deck app starts by itself.")
-                    : Check(id: "deckLogin", group: "Start at login", title: "Stream Deck opens at login", status: .warn,
-                            detail: "After a restart someone has to open the Stream Deck app by hand.",
-                            action: .addStreamDeckToLogin))
+                out.append(deckLoginCheck(autoStart: false, loginItem: deckItem, opensItself: s.deckOpensItself))
             }
         case .notAllowed:
             pass.entries.append(LogEntry(title: "What opens at login", language: "AppleScript", code: readLoginItemsScript,
@@ -8342,6 +8374,7 @@ func passTitlesForCheck(_ id: String) -> [String] {
     case "lidsleep": return ["Sleep with the lid closed", "Power source"]
     case "upd": return ["Automatic macOS updates"]
     case "reopen": return ["Old apps reopen at start-up"]
+    case "deckLogin": return ["What opens at login", "Stream Deck's own Start at login"]
     default: return ["Running apps"]
     }
 }
